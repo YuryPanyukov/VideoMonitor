@@ -1,0 +1,274 @@
+package Code_SyS.videomonitor.client
+
+import android.app.Application
+import android.util.Log
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import Code_SyS.videomonitor.RadioNannyApp
+import Code_SyS.videomonitor.media.ClientMediaSession
+import Code_SyS.videomonitor.notify.AlertNotifier
+import Code_SyS.videomonitor.protocol.ConnectionInfo
+import Code_SyS.videomonitor.protocol.MsgType
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import org.webrtc.PeerConnection
+import org.webrtc.SurfaceViewRenderer
+
+enum class MediaStatus { OFF, CONNECTING, CONNECTED, FAILED }
+
+/**
+ * Хранит намерение пользователя смотреть/слушать и решает,
+ * нужно ли автоматически поднять медиа после восстановления сигнального соединения.
+ */
+internal class MediaAutoRestart {
+    private var wanted = false
+    private var connected = false
+
+    fun userStart() {
+        wanted = true
+    }
+
+    fun userStop() {
+        wanted = false
+    }
+
+    fun newConnection() {
+        wanted = false
+        connected = false
+    }
+
+    fun onState(isConnected: Boolean): Boolean {
+        val shouldRestart = isConnected && !connected && wanted
+        connected = isConnected
+        return shouldRestart
+    }
+}
+
+class ClientViewModel(app: Application) : AndroidViewModel(app) {
+    private val settings = (app as RadioNannyApp).settings
+    private val manager = ClientConnectionManager(viewModelScope)
+    private val notifier = AlertNotifier(app)
+    private val mediaScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    val state: StateFlow<ClientState> = manager.state
+
+    private val _batteryPercent = MutableStateFlow<Int?>(null)
+    val batteryPercent: StateFlow<Int?> = _batteryPercent.asStateFlow()
+
+    private val _batteryCharging = MutableStateFlow(false)
+    val batteryCharging: StateFlow<Boolean> = _batteryCharging.asStateFlow()
+
+    private val _torchOn = MutableStateFlow<Boolean?>(null)
+    val torchOn: StateFlow<Boolean?> = _torchOn.asStateFlow()
+
+    private val _torchError = MutableStateFlow<String?>(null)
+    val torchError: StateFlow<String?> = _torchError.asStateFlow()
+
+    private val _alertText = MutableStateFlow<String?>(null)
+    val alertText: StateFlow<String?> = _alertText.asStateFlow()
+
+    private val _mediaActive = MutableStateFlow(false)
+    val mediaActive: StateFlow<Boolean> = _mediaActive.asStateFlow()
+
+    private val _mediaStatus = MutableStateFlow(MediaStatus.OFF)
+    val mediaStatus: StateFlow<MediaStatus> = _mediaStatus.asStateFlow()
+
+    private val _talking = MutableStateFlow(false)
+    val talking: StateFlow<Boolean> = _talking.asStateFlow()
+
+    private val _mediaError = MutableStateFlow<String?>(null)
+    val mediaError: StateFlow<String?> = _mediaError.asStateFlow()
+
+    private val _volumeLevel = MutableStateFlow(0)
+    val volumeLevel: StateFlow<Int> = _volumeLevel.asStateFlow()
+
+    val alertSound: StateFlow<Boolean> = settings.alertSound.stateIn(
+        viewModelScope, SharingStarted.Eagerly, true
+    )
+    val alertVibrate: StateFlow<Boolean> = settings.alertVibrate.stateIn(
+        viewModelScope, SharingStarted.Eagerly, true
+    )
+
+    private var mediaSession: ClientMediaSession? = null
+    private var renderer: SurfaceViewRenderer? = null
+    private val mediaAutoRestart = MediaAutoRestart()
+
+    init {
+        viewModelScope.launch {
+            manager.messages.collect { env ->
+                when (env.type) {
+                    MsgType.ALERT -> {
+                        val level = env.payload["level"]?.toIntOrNull() ?: 0
+                        _alertText.value = "Громкий звук у наблюдателя: $level%"
+                        runCatching {
+                            notifier.notifyVolumeAlert(level, alertSound.value, alertVibrate.value)
+                        }
+                    }
+                    MsgType.LEVEL -> {
+                        _volumeLevel.value = env.payload["level"]?.toIntOrNull()?.coerceIn(0, 100) ?: 0
+                    }
+                    MsgType.BATTERY -> {
+                        _batteryPercent.value = env.payload["percent"]?.toIntOrNull()
+                        _batteryCharging.value = env.payload["charging"].toBoolean()
+                    }
+                    MsgType.TORCH_STATE -> {
+                        val ok = env.payload["ok"].toBoolean()
+                        if (ok) {
+                            _torchOn.value = env.payload["on"].toBoolean()
+                            _torchError.value = null
+                        } else {
+                            _torchError.value = env.payload["error"]
+                                ?.takeIf { it.isNotBlank() }
+                                ?: "Не удалось переключить фонарик"
+                        }
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
+            manager.state.collect { st ->
+                val shouldResumeMedia = mediaAutoRestart.onState(st is ClientState.Connected)
+                if (st is ClientState.Connected) {
+                    if (shouldResumeMedia) startMediaInternal()
+                } else {
+                    closeMediaSession()
+                    _batteryPercent.value = null
+                    _batteryCharging.value = false
+                    _torchOn.value = null
+                    _volumeLevel.value = 0
+                }
+            }
+        }
+    }
+
+    fun connect(info: ConnectionInfo) {
+        mediaAutoRestart.newConnection()
+        closeMediaSession()
+        _alertText.value = null
+        _torchError.value = null
+        _mediaError.value = null
+        _batteryPercent.value = null
+        manager.connect(info)
+    }
+
+    fun disconnect() {
+        stopMedia()
+        manager.disconnect()
+    }
+
+    fun startMedia() {
+        if (state.value !is ClientState.Connected) return
+        mediaAutoRestart.userStart()
+        startMediaInternal()
+    }
+
+    fun stopMedia() {
+        mediaAutoRestart.userStop()
+        closeMediaSession()
+    }
+
+    private fun startMediaInternal() {
+        if (state.value !is ClientState.Connected) return
+        if (mediaSession != null) return
+        _mediaError.value = null
+        _mediaStatus.value = MediaStatus.CONNECTING
+        lateinit var session: ClientMediaSession
+        session = ClientMediaSession(
+            context = getApplication(),
+            scope = mediaScope,
+            onSignal = { type, payload ->
+                if (mediaSession === session) manager.send(type, payload)
+            },
+            onIceState = { state ->
+                if (mediaSession === session) {
+                    _mediaStatus.value = when (state) {
+                        PeerConnection.IceConnectionState.CONNECTED,
+                        PeerConnection.IceConnectionState.COMPLETED -> MediaStatus.CONNECTED
+                        PeerConnection.IceConnectionState.FAILED -> MediaStatus.FAILED
+                        PeerConnection.IceConnectionState.CLOSED -> MediaStatus.OFF
+                        else -> MediaStatus.CONNECTING
+                    }
+                }
+            },
+            onError = { message ->
+                if (mediaSession === session) _mediaError.value = message
+            },
+            onLog = { Log.d(TAG, it) }
+        )
+        mediaSession = session
+        _mediaActive.value = true
+        renderer?.let { session.attachRenderer(it) }
+        session.start()
+    }
+
+    private fun closeMediaSession() {
+        val session = mediaSession ?: return
+        mediaSession = null
+        _mediaActive.value = false
+        _mediaStatus.value = MediaStatus.OFF
+        _mediaError.value = null
+        _talking.value = false
+        runCatching { session.close() }
+        if (state.value is ClientState.Connected) {
+            manager.send(MsgType.MEDIA_STOP)
+        }
+    }
+
+    fun setTalk(enabled: Boolean) {
+        _talking.value = enabled
+        mediaSession?.setTalkEnabled(enabled)
+    }
+
+    fun toggleTorch() {
+        val target = !(_torchOn.value ?: false)
+        _torchError.value = null
+        manager.send(MsgType.TORCH, mapOf("on" to target.toString()))
+    }
+
+    fun onRendererReady(view: SurfaceViewRenderer) {
+        renderer = view
+        mediaSession?.attachRenderer(view)
+    }
+
+    fun onRendererReleased(view: SurfaceViewRenderer) {
+        if (renderer === view) renderer = null
+        mediaSession?.attachRenderer(null)
+    }
+
+    fun setAlertSound(enabled: Boolean) {
+        viewModelScope.launch { settings.setAlertSound(enabled) }
+    }
+
+    fun setAlertVibrate(enabled: Boolean) {
+        viewModelScope.launch { settings.setAlertVibrate(enabled) }
+    }
+
+    fun clearAlert() {
+        _alertText.value = null
+        runCatching { notifier.cancel() }
+    }
+
+    fun clearTorchError() {
+        _torchError.value = null
+    }
+
+    override fun onCleared() {
+        stopMedia()
+        manager.disconnect()
+        mediaScope.cancel()
+        super.onCleared()
+    }
+
+    companion object {
+        private const val TAG = "RadioNanny/Client"
+    }
+}

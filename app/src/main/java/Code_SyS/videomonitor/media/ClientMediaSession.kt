@@ -1,0 +1,205 @@
+package Code_SyS.videomonitor.media
+
+import android.content.Context
+import Code_SyS.videomonitor.protocol.MsgType
+import kotlinx.coroutines.CoroutineScope
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
+import org.webrtc.DataChannel
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
+import org.webrtc.PeerConnection
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.VideoSink
+import org.webrtc.VideoTrack
+
+/**
+ * Медиа-сессия клиента: принимает видео и аудио наблюдателя,
+ * отправляет голос клиента при включённом микрофоне.
+ */
+class ClientMediaSession(
+    context: Context,
+    @Suppress("unused") private val scope: CoroutineScope,
+    private val onSignal: (String, Map<String, String>) -> Unit,
+    private val onVideoTrack: (VideoTrack?) -> Unit = {},
+    private val onIceState: (PeerConnection.IceConnectionState?) -> Unit = {},
+    private val onError: (String) -> Unit = {},
+    private val onLog: (String) -> Unit = {}
+) {
+    private val resources = WebRtcCore.createResources(context)
+    private var pc: PeerConnection? = null
+    private var audioSource: AudioSource? = null
+    private var localAudioTrack: AudioTrack? = null
+    private var remoteVideoTrack: VideoTrack? = null
+    private var renderer: VideoSink? = null
+
+    private val pendingRemoteIce = mutableListOf<IceCandidate>()
+    @Volatile
+    private var remoteDescriptionSet = false
+    @Volatile
+    private var closed = false
+
+    private fun reportError(message: String) {
+        onLog(message)
+        onError(message)
+    }
+
+    fun start() {
+        if (closed) return
+        val config = PeerConnection.RTCConfiguration(emptyList<PeerConnection.IceServer>()).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+        }
+        val peer = resources.factory.createPeerConnection(config, buildObserver())
+        if (peer == null) {
+            reportError("Не удалось создать WebRTC-соединение")
+            return
+        }
+        pc = peer
+
+        runCatching {
+            val src = resources.factory.createAudioSource(MediaConstraints())
+            audioSource = src
+            val track = resources.factory.createAudioTrack("client-audio", src)
+            track.setEnabled(false)
+            localAudioTrack = track
+            peer.addTrack(track)
+        }.onFailure { reportError("Микрофон клиента недоступен: ${it.message}") }
+
+        runCatching {
+            peer.addTransceiver(
+                MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+                RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+            )
+        }.onFailure { reportError("Не удалось добавить видео-трансивер: ${it.message}") }
+
+        val constraints = MediaConstraints().apply {
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
+            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
+        }
+        peer.createOffer(object : SimpleSdpObserver() {
+            override fun onCreateSuccess(sdp: SessionDescription?) {
+                if (sdp == null) return
+                peer.setLocalDescription(object : SimpleSdpObserver() {
+                    override fun onSetSuccess() {
+                        onSignal(MsgType.OFFER, mapOf("sdp" to sdp.description))
+                    }
+
+                    override fun onSetFailure(error: String?) {
+                        reportError("Ошибка установки локального описания: $error")
+                    }
+                }, sdp)
+            }
+
+            override fun onCreateFailure(error: String?) {
+                reportError("Ошибка создания offer: $error")
+            }
+        }, constraints)
+    }
+
+    fun handleAnswer(answerSdp: String) {
+        val peer = pc ?: return
+        val answer = SessionDescription(SessionDescription.Type.ANSWER, answerSdp)
+        peer.setRemoteDescription(object : SimpleSdpObserver() {
+            override fun onSetSuccess() {
+                remoteDescriptionSet = true
+                val queued = pendingRemoteIce.toList()
+                pendingRemoteIce.clear()
+                queued.forEach { runCatching { peer.addIceCandidate(it) } }
+            }
+
+            override fun onSetFailure(error: String?) {
+                reportError("Ошибка принятия ответа наблюдателя: $error")
+            }
+        }, answer)
+    }
+
+    fun handleIce(sdpMid: String, sdpMLineIndex: Int, candidate: String) {
+        val ice = IceCandidate(sdpMid.ifBlank { null }, sdpMLineIndex, candidate)
+        val peer = pc
+        if (remoteDescriptionSet && peer != null) {
+            runCatching { peer.addIceCandidate(ice) }
+        } else {
+            pendingRemoteIce.add(ice)
+        }
+    }
+
+    fun setTalkEnabled(enabled: Boolean) {
+        runCatching { localAudioTrack?.setEnabled(enabled) }
+    }
+
+    fun attachRenderer(sink: VideoSink?) {
+        renderer?.let { old -> runCatching { remoteVideoTrack?.removeSink(old) } }
+        renderer = sink
+        if (sink != null) {
+            runCatching { remoteVideoTrack?.addSink(sink) }
+        }
+    }
+
+    private fun attachRemoteVideo(track: VideoTrack) {
+        if (remoteVideoTrack === track) return
+        renderer?.let { runCatching { remoteVideoTrack?.removeSink(it) } }
+        remoteVideoTrack = track
+        renderer?.let { runCatching { track.addSink(it) } }
+        onVideoTrack(track)
+    }
+
+    private fun buildObserver() = object : PeerConnection.Observer {
+        override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+        override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {
+            onIceState(state)
+        }
+        override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
+        override fun onIceCandidate(candidate: IceCandidate?) {
+            val c = candidate ?: return
+            onSignal(
+                MsgType.ICE,
+                mapOf(
+                    "sdpMid" to (c.sdpMid ?: ""),
+                    "sdpMLineIndex" to c.sdpMLineIndex.toString(),
+                    "candidate" to c.sdp
+                )
+            )
+        }
+
+        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+        override fun onAddStream(stream: MediaStream?) {
+            stream?.videoTracks?.forEach { track -> attachRemoteVideo(track) }
+        }
+
+        override fun onRemoveStream(stream: MediaStream?) {}
+        override fun onDataChannel(channel: DataChannel?) {}
+        override fun onRenegotiationNeeded() {}
+        override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
+            val track = receiver?.track()
+            if (track is VideoTrack) attachRemoteVideo(track)
+        }
+
+        override fun onTrack(transceiver: RtpTransceiver?) {
+            val track = transceiver?.receiver?.track()
+            if (track is VideoTrack) attachRemoteVideo(track)
+        }
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        attachRenderer(null)
+        runCatching { remoteVideoTrack?.dispose() }
+        remoteVideoTrack = null
+        runCatching { onVideoTrack(null) }
+        runCatching { localAudioTrack?.dispose() }
+        localAudioTrack = null
+        runCatching { audioSource?.dispose() }
+        audioSource = null
+        runCatching { pc?.close() }
+        runCatching { pc?.dispose() }
+        pc = null
+        resources.dispose()
+    }
+}

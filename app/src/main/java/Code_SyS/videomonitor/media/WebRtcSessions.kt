@@ -1,0 +1,236 @@
+package Code_SyS.videomonitor.media
+
+import android.Manifest
+import android.content.Context
+import android.content.pm.PackageManager
+import androidx.core.content.ContextCompat
+import Code_SyS.videomonitor.protocol.MsgType
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.webrtc.AudioSource
+import org.webrtc.AudioTrack
+import org.webrtc.Camera2Enumerator
+import org.webrtc.CameraVideoCapturer
+import org.webrtc.DataChannel
+import org.webrtc.IceCandidate
+import org.webrtc.MediaConstraints
+import org.webrtc.MediaStream
+import org.webrtc.MediaStreamTrack
+import org.webrtc.PeerConnection
+import org.webrtc.RTCStatsCollectorCallback
+import org.webrtc.RTCStatsReport
+import org.webrtc.RtpReceiver
+import org.webrtc.RtpTransceiver
+import org.webrtc.SdpObserver
+import org.webrtc.SessionDescription
+import org.webrtc.SurfaceTextureHelper
+import org.webrtc.VideoCapturer
+import org.webrtc.VideoSource
+import org.webrtc.VideoTrack
+
+internal open class SimpleSdpObserver : SdpObserver {
+    override fun onCreateSuccess(sdp: SessionDescription?) {}
+    override fun onSetSuccess() {}
+    override fun onCreateFailure(error: String?) {}
+    override fun onSetFailure(error: String?) {}
+}
+
+/**
+ * Медиа-сессия наблюдателя: отправляет клиенту микрофон и камеру,
+ * принимает голос клиента (воспроизводится через WebRTC ADM).
+ */
+class ObserverMediaSession(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val onSignal: (String, Map<String, String>) -> Unit,
+    private val onAudioLevel: (Double) -> Unit,
+    private val onLog: (String) -> Unit = {}
+) {
+    private val resources = WebRtcCore.createResources(context)
+    private var pc: PeerConnection? = null
+    private var audioSource: AudioSource? = null
+    private var audioTrack: AudioTrack? = null
+    private var videoSource: VideoSource? = null
+    private var videoTrack: VideoTrack? = null
+    private var videoCapturer: CameraVideoCapturer? = null
+    private var surfaceHelper: SurfaceTextureHelper? = null
+
+    private val pendingRemoteIce = mutableListOf<IceCandidate>()
+    @Volatile
+    private var remoteDescriptionSet = false
+    private var statsJob: Job? = null
+    @Volatile
+    private var closed = false
+
+    fun startWithOffer(offerSdp: String) {
+        if (closed) return
+        val config = PeerConnection.RTCConfiguration(emptyList<PeerConnection.IceServer>()).apply {
+            sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
+        }
+        val peer = resources.factory.createPeerConnection(config, buildObserver())
+        if (peer == null) {
+            onLog("Не удалось создать PeerConnection наблюдателя")
+            return
+        }
+        pc = peer
+
+        runCatching {
+            val src = resources.factory.createAudioSource(MediaConstraints())
+            audioSource = src
+            val track = resources.factory.createAudioTrack("observer-audio", src)
+            audioTrack = track
+            peer.addTrack(track)
+        }.onFailure { onLog("Аудио недоступно: ${it.message}") }
+
+        val cameraTrack = createCameraTrack()
+        if (cameraTrack != null) {
+            videoTrack = cameraTrack
+            peer.addTrack(cameraTrack)
+        }
+
+        val offer = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
+        peer.setRemoteDescription(object : SimpleSdpObserver() {
+            override fun onSetSuccess() {
+                remoteDescriptionSet = true
+                flushPendingIce(peer)
+                peer.createAnswer(object : SimpleSdpObserver() {
+                    override fun onCreateSuccess(sdp: SessionDescription?) {
+                        if (sdp == null) return
+                        peer.setLocalDescription(object : SimpleSdpObserver() {
+                            override fun onSetSuccess() {
+                                onSignal(MsgType.ANSWER, mapOf("sdp" to sdp.description))
+                                startStatsLoop(peer)
+                            }
+
+                            override fun onSetFailure(error: String?) {
+                                onLog("setLocalDescription(answer): $error")
+                            }
+                        }, sdp)
+                    }
+
+                    override fun onCreateFailure(error: String?) {
+                        onLog("createAnswer: $error")
+                    }
+                }, MediaConstraints())
+            }
+
+            override fun onSetFailure(error: String?) {
+                onLog("setRemoteDescription(offer): $error")
+            }
+        }, offer)
+    }
+
+    fun handleIce(sdpMid: String, sdpMLineIndex: Int, candidate: String) {
+        val ice = IceCandidate(sdpMid.ifBlank { null }, sdpMLineIndex, candidate)
+        val peer = pc
+        if (remoteDescriptionSet && peer != null) {
+            runCatching { peer.addIceCandidate(ice) }
+        } else {
+            pendingRemoteIce.add(ice)
+        }
+    }
+
+    private fun flushPendingIce(peer: PeerConnection) {
+        val queued = pendingRemoteIce.toList()
+        pendingRemoteIce.clear()
+        queued.forEach { runCatching { peer.addIceCandidate(it) } }
+    }
+
+    private fun createCameraTrack(): VideoTrack? {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
+            != PackageManager.PERMISSION_GRANTED
+        ) return null
+        if (!Camera2Enumerator.isSupported(context)) return null
+        return runCatching {
+            val enumerator = Camera2Enumerator(context)
+            val name = enumerator.deviceNames.firstOrNull { enumerator.isBackFacing(it) }
+                ?: enumerator.deviceNames.firstOrNull()
+                ?: return null
+            val capturer = enumerator.createCapturer(name, null)
+            val source = resources.factory.createVideoSource(capturer.isScreencast)
+            val helper = SurfaceTextureHelper.create("ObserverCamera", resources.eglBase.eglBaseContext)
+            capturer.initialize(helper, context, source.capturerObserver)
+            capturer.startCapture(640, 480, 15)
+            videoCapturer = capturer
+            videoSource = source
+            surfaceHelper = helper
+            resources.factory.createVideoTrack("observer-video", source)
+        }.onFailure {
+            onLog("Камера недоступна: ${it.message}")
+        }.getOrNull()
+    }
+
+    private fun startStatsLoop(peer: PeerConnection) {
+        statsJob?.cancel()
+        statsJob = scope.launch(Dispatchers.Default) {
+            while (isActive && !closed) {
+                delay(500)
+                runCatching {
+                    peer.getStats(object : RTCStatsCollectorCallback {
+                        override fun onStatsDelivered(report: RTCStatsReport?) {
+                            if (report == null) return
+                            val level = report.statsMap.values
+                                .mapNotNull { AudioLevelParser.extract(it.type, it.members) }
+                                .maxOrNull()
+                            if (level != null) onAudioLevel(level)
+                        }
+                    })
+                }
+            }
+        }
+    }
+
+    private fun buildObserver() = object : PeerConnection.Observer {
+        override fun onSignalingChange(state: PeerConnection.SignalingState?) {}
+        override fun onIceConnectionChange(state: PeerConnection.IceConnectionState?) {}
+        override fun onIceConnectionReceivingChange(receiving: Boolean) {}
+        override fun onIceGatheringChange(state: PeerConnection.IceGatheringState?) {}
+        override fun onIceCandidate(candidate: IceCandidate?) {
+            val c = candidate ?: return
+            onSignal(
+                MsgType.ICE,
+                mapOf(
+                    "sdpMid" to (c.sdpMid ?: ""),
+                    "sdpMLineIndex" to c.sdpMLineIndex.toString(),
+                    "candidate" to c.sdp
+                )
+            )
+        }
+
+        override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
+        override fun onAddStream(stream: MediaStream?) {}
+        override fun onRemoveStream(stream: MediaStream?) {}
+        override fun onDataChannel(channel: DataChannel?) {}
+        override fun onRenegotiationNeeded() {}
+        override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {}
+        override fun onTrack(transceiver: RtpTransceiver?) {}
+    }
+
+    fun close() {
+        if (closed) return
+        closed = true
+        statsJob?.cancel()
+        statsJob = null
+        runCatching { videoCapturer?.stopCapture() }
+        runCatching { videoCapturer?.dispose() }
+        videoCapturer = null
+        runCatching { surfaceHelper?.dispose() }
+        surfaceHelper = null
+        runCatching { videoTrack?.dispose() }
+        videoTrack = null
+        runCatching { videoSource?.dispose() }
+        videoSource = null
+        runCatching { audioTrack?.dispose() }
+        audioTrack = null
+        runCatching { audioSource?.dispose() }
+        audioSource = null
+        runCatching { pc?.close() }
+        runCatching { pc?.dispose() }
+        pc = null
+        resources.dispose()
+    }
+}

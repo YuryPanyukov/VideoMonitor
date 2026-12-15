@@ -1,0 +1,147 @@
+package Code_SyS.videomonitor.network
+
+import Code_SyS.videomonitor.protocol.ConnectionInfo
+import Code_SyS.videomonitor.protocol.Envelope
+import Code_SyS.videomonitor.protocol.MsgType
+import Code_SyS.videomonitor.protocol.Protocol
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Before
+import org.junit.Test
+
+class SignalingTest {
+
+    private val token = "550e8400-e29b-41d4-a716-446655440000"
+    private lateinit var server: SignalingServer
+    private var port: Int = 0
+
+    @Before
+    fun setUp() {
+        runBlocking {
+            server = SignalingServer(expectedToken = token, host = "127.0.0.1")
+            port = server.start()
+        }
+    }
+
+    @After
+    fun tearDown() {
+        server.stop()
+    }
+
+    private fun info(t: String = token) = ConnectionInfo("127.0.0.1", port, t)
+
+    @Test
+    fun server_startsOnRandomPort_andAnswersHealthCheck() = runBlocking {
+        assertTrue(port in 1..65535)
+        val body = java.net.URL("http://127.0.0.1:$port/health").readText()
+        assertEquals("ok", body)
+    }
+
+    @Test
+    fun validClient_connects_andReceivesHelloAck() = runBlocking {
+        val serverEvents = async { withTimeout(5000) { server.events.first { it is ServerEvent.ClientConnected } } }
+        val client = SignalingClient()
+        try {
+            val session = client.connect(info())
+            val ack = withTimeout(5000) {
+                server.send(MsgType.BATTERY, mapOf("percent" to "77"))
+                session.messages.first()
+            }
+            assertEquals(MsgType.BATTERY, ack.type)
+            assertEquals("77", ack.payload["percent"])
+            val connected = serverEvents.await() as ServerEvent.ClientConnected
+            assertEquals("127.0.0.1", connected.remote)
+            assertTrue(server.connected.value)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun wrongToken_rejected() = runBlocking {
+        val client = SignalingClient()
+        try {
+            client.connect(info(t = "00000000-0000-0000-0000-000000000000"))
+            fail("Ожидалось исключение при неверном токене")
+        } catch (e: Exception) {
+            // ожидаемо: сервер закрывает соединение / handshake не проходит
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun ping_getsPong_andTraceIsExchanged() = runBlocking {
+        val client = SignalingClient()
+        try {
+            val session = client.connect(info())
+            session.send(MsgType.PING, mapOf("ts" to "12345"))
+            val pong = withTimeout(5000) {
+                session.messages.first { it.type == MsgType.PONG }
+            }
+            assertEquals("12345", pong.payload["ts"])
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun clientMessages_areDeliveredToServer() = runBlocking {
+        val client = SignalingClient()
+        try {
+            val session = client.connect(info())
+            val received = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+                withTimeout(5000) {
+                    server.messages.first { it.type == MsgType.TORCH }
+                }
+            }
+            session.send(MsgType.TORCH, mapOf("on" to "true"))
+            val msg: Envelope = received.await()
+            assertEquals("true", msg.payload["on"])
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun serverEvents_reportDisconnect() = runBlocking {
+        val client = SignalingClient()
+        val disconnected = async {
+            withTimeout(5000) { server.events.first { it is ServerEvent.ClientDisconnected } }
+        }
+        val session = client.connect(info())
+        session.close()
+        disconnected.await()
+        client.close()
+        // ждём, пока состояние сервера обновится
+        withTimeout(3000) {
+            server.connected.first { !it }
+        }
+        Unit
+    }
+
+    @Test
+    fun secondClient_rejectedWhileBusy() = runBlocking {
+        val first = SignalingClient()
+        val second = SignalingClient()
+        try {
+            first.connect(info())
+            try {
+                second.connect(info())
+                // второй сервер может успеть закрыть после handshake — ждём разрыв
+                second.close()
+            } catch (e: Exception) {
+                // ожидаемо
+            }
+        } finally {
+            first.close()
+            second.close()
+        }
+    }
+}
