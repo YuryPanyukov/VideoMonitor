@@ -30,7 +30,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.UUID
 
 class ObserverForegroundService : Service() {
 
@@ -91,13 +90,18 @@ class ObserverForegroundService : Service() {
     }
 
     private suspend fun runSession() {
-        val token = UUID.randomUUID().toString()
+        val settings = (application as RadioNannyApp).settings
+        val token = settings.getOrCreateObserverToken()
         val deviceName = listOf(Build.MANUFACTURER, Build.MODEL)
             .filterNotNull().joinToString(" ").trim().ifBlank { "Android" }
-        val srv = SignalingServer(expectedToken = token, deviceName = deviceName)
-        server = srv
+        var srv: SignalingServer? = null
         try {
-            val port = srv.start()
+            val port = startStableServer(settings.getObserverPort(), token, deviceName) { started ->
+                srv = started
+                server = started
+            }
+            val activeServer = srv ?: error("Сервер не запущен")
+            settings.setObserverPort(port)
             val ip = NetworkUtils.localWifiIpv4()
                 ?: error("Нет подключения к Wi-Fi. Подключите телефон к локальной сети.")
             val info = ConnectionInfo(ip, port, token)
@@ -105,17 +109,50 @@ class ObserverForegroundService : Service() {
             updateNotification("Ожидание клиента")
             Log.i(TAG, "Session started: $ip:$port")
 
-            scope.launch { collectEvents(srv) }
-            scope.launch { collectMessages(srv) }
-            scope.launch { batteryLoop(srv) }
+            scope.launch { collectEvents(activeServer) }
+            scope.launch { collectMessages(activeServer) }
+            scope.launch { batteryLoop(activeServer) }
         } catch (t: Throwable) {
             Log.e(TAG, "Session start failed", t)
             ObserverSessionManager.onError(t.message ?: "Ошибка запуска наблюдения")
             updateNotification("Ошибка: ${t.message ?: "неизвестно"}")
-            srv.stop()
+            srv?.stop()
             server = null
             stopSelf()
         }
+    }
+
+    /**
+     * Пытается занять сохранённый порт (чтобы старый QR-код продолжал работать),
+     * и только при неудаче берёт случайный свободный порт.
+     */
+    private suspend fun startStableServer(
+        preferredPort: Int,
+        token: String,
+        deviceName: String,
+        onCreated: (SignalingServer) -> Unit
+    ): Int {
+        if (preferredPort > 0) {
+            repeat(7) { attempt ->
+                val srv = SignalingServer(
+                    expectedToken = token,
+                    deviceName = deviceName,
+                    bindPort = preferredPort
+                )
+                onCreated(srv)
+                val started = runCatching { srv.start() }.isSuccess
+                if (started) return preferredPort
+                srv.stop()
+                if (attempt < 6) delay(250)
+            }
+        }
+        val fallback = SignalingServer(
+            expectedToken = token,
+            deviceName = deviceName,
+            bindPort = 0
+        )
+        onCreated(fallback)
+        return fallback.start()
     }
 
     private suspend fun collectEvents(srv: SignalingServer) {
@@ -177,7 +214,14 @@ class ObserverForegroundService : Service() {
                 }
                 MsgType.TORCH -> {
                     val on = env.payload["on"].toBoolean()
-                    val result = torchController.setTorch(on)
+                    // Пока идёт видео, камера занята захватом — фонарик переключаем в её сеансе.
+                    val viaCamera = mediaSession?.setTorch(on) == true
+                    val result = if (viaCamera) {
+                        Result.success(Unit)
+                    } else {
+                        torchController.setTorch(on)
+                    }
+                    Log.i(TAG, "Torch on=$on viaCamera=$viaCamera ok=${result.isSuccess} err=${result.exceptionOrNull()?.message}")
                     srv.send(
                         MsgType.TORCH_STATE,
                         mapOf(

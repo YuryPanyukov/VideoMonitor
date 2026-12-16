@@ -42,6 +42,10 @@ class ClientMediaSession(
     @Volatile
     private var remoteDescriptionSet = false
     @Volatile
+    private var localDescriptionSet = false
+    @Volatile
+    private var talkEnabled = false
+    @Volatile
     private var closed = false
 
     private fun reportError(message: String) {
@@ -64,8 +68,9 @@ class ClientMediaSession(
         runCatching {
             val src = resources.factory.createAudioSource(MediaConstraints())
             audioSource = src
+            // Трек добавляется включённым, чтобы в SDP аудио-линия была sendrecv;
+            // глушим его уже после установки локального описания.
             val track = resources.factory.createAudioTrack("client-audio", src)
-            track.setEnabled(false)
             localAudioTrack = track
             peer.addTrack(track)
         }.onFailure { reportError("Микрофон клиента недоступен: ${it.message}") }
@@ -77,16 +82,15 @@ class ClientMediaSession(
             )
         }.onFailure { reportError("Не удалось добавить видео-трансивер: ${it.message}") }
 
-        val constraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveAudio", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("OfferToReceiveVideo", "true"))
-        }
         peer.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription?) {
                 if (sdp == null) return
                 peer.setLocalDescription(object : SimpleSdpObserver() {
                     override fun onSetSuccess() {
+                        localDescriptionSet = true
+                        onLog("Локальное описание клиента: ${sdp.description.length} символов")
                         onSignal(MsgType.OFFER, mapOf("sdp" to sdp.description))
+                        runCatching { localAudioTrack?.setEnabled(talkEnabled) }
                     }
 
                     override fun onSetFailure(error: String?) {
@@ -98,7 +102,7 @@ class ClientMediaSession(
             override fun onCreateFailure(error: String?) {
                 reportError("Ошибка создания offer: $error")
             }
-        }, constraints)
+        }, MediaConstraints())
     }
 
     fun handleAnswer(answerSdp: String) {
@@ -129,7 +133,11 @@ class ClientMediaSession(
     }
 
     fun setTalkEnabled(enabled: Boolean) {
-        runCatching { localAudioTrack?.setEnabled(enabled) }
+        talkEnabled = enabled
+        if (localDescriptionSet || enabled) {
+            runCatching { localAudioTrack?.setEnabled(enabled) }
+            onLog("Режим «говорить»: ${if (enabled) "включён" else "выключен"}")
+        }
     }
 
     fun attachRenderer(sink: VideoSink?) {

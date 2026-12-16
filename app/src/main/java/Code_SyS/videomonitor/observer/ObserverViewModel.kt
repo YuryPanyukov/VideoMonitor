@@ -9,10 +9,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import Code_SyS.videomonitor.RadioNannyApp
 import Code_SyS.videomonitor.data.SettingsRepository
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 class ObserverViewModel(app: Application) : AndroidViewModel(app) {
     private val settings = (app as RadioNannyApp).settings
@@ -41,6 +44,23 @@ class ObserverViewModel(app: Application) : AndroidViewModel(app) {
             action = ObserverForegroundService.ACTION_STOP
         }
         context.startService(intent)
+    }
+
+    /** Явный сброс токена. Старый QR-код после этого перестанет работать. */
+    fun resetToken(context: Context) {
+        viewModelScope.launch {
+            settings.resetObserverToken()
+            val active = sessionState.value is SessionState.Waiting ||
+                sessionState.value is SessionState.ClientConnected
+            if (active) {
+                stopService(context)
+                withTimeoutOrNull(3000) {
+                    sessionState.first { it is SessionState.Idle }
+                }
+                delay(300)
+                startService(context)
+            }
+        }
     }
 
     fun isIgnoringBatteryOptimizations(context: Context): Boolean {

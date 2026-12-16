@@ -40,7 +40,8 @@ sealed interface ServerEvent {
 class SignalingServer(
     private val expectedToken: String,
     private val host: String = "0.0.0.0",
-    private val deviceName: String = "Android"
+    private val deviceName: String = "Android",
+    private val bindPort: Int = 0
 ) {
     private var server: EmbeddedServer<*, *>? = null
     @Volatile
@@ -59,7 +60,7 @@ class SignalingServer(
     val connected: StateFlow<Boolean> = _connected.asStateFlow()
 
     suspend fun start(): Int {
-        val embedded = embeddedServer(CIO, port = 0, host = host) {
+        val embedded = embeddedServer(CIO, port = bindPort, host = host) {
             install(WebSockets) {
                 pingPeriodMillis = 20.seconds.inWholeMilliseconds
                 timeoutMillis = 30.seconds.inWholeMilliseconds

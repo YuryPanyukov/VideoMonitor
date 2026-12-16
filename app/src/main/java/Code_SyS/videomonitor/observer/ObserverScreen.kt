@@ -46,6 +46,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import Code_SyS.videomonitor.protocol.QrCodec
+import Code_SyS.videomonitor.ui.PermissionNotice
 import Code_SyS.videomonitor.ui.QrBitmap
 import kotlin.math.roundToInt
 
@@ -62,6 +63,7 @@ fun ObserverScreen(
     val threshold by viewModel.thresholdPercent.collectAsStateWithLifecycle()
     var permissionError by remember { mutableStateOf<String?>(null) }
     var showVendorDialog by remember { mutableStateOf(false) }
+    var showResetTokenDialog by remember { mutableStateOf(false) }
     var ignoringBattery by remember { mutableStateOf(viewModel.isIgnoringBatteryOptimizations(context)) }
 
     LifecycleResumeEffect(Unit) {
@@ -74,15 +76,22 @@ fun ObserverScreen(
     ) { result ->
         val audioOk = result[Manifest.permission.RECORD_AUDIO]
             ?: hasPermission(context, Manifest.permission.RECORD_AUDIO)
+        val cameraOk = result[Manifest.permission.CAMERA]
+            ?: hasPermission(context, Manifest.permission.CAMERA)
         val notifOk = if (Build.VERSION.SDK_INT >= 33) {
             result[Manifest.permission.POST_NOTIFICATIONS]
                 ?: hasPermission(context, Manifest.permission.POST_NOTIFICATIONS)
         } else true
-        if (audioOk && notifOk) {
+        if (audioOk && cameraOk && notifOk) {
             permissionError = null
             viewModel.startService(context)
         } else {
-            permissionError = "Без разрешений на микрофон и уведомления наблюдение невозможно. " +
+            val missing = buildList {
+                if (!audioOk) add("микрофон")
+                if (!cameraOk) add("камера")
+                if (!notifOk) add("уведомления")
+            }
+            permissionError = "Наблюдение не начато: нет разрешений (${missing.joinToString(", ")}). " +
                 "Разрешите их в настройках приложения."
         }
     }
@@ -102,6 +111,12 @@ fun ObserverScreen(
         }
     }
 
+    val requiredPermissions = buildList {
+        add(Manifest.permission.RECORD_AUDIO)
+        add(Manifest.permission.CAMERA)
+        if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     val active = state is SessionState.Waiting || state is SessionState.ClientConnected
 
     Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
@@ -118,6 +133,8 @@ fun ObserverScreen(
                 "Телефон слушает громкость и передаёт видео/аудио клиенту по локальной сети.",
                 style = MaterialTheme.typography.bodySmall
             )
+
+            PermissionNotice(permissions = requiredPermissions, context = context)
 
             if (active) {
                 OutlinedButton(
@@ -204,6 +221,16 @@ fun ObserverScreen(
                                 style = MaterialTheme.typography.bodySmall,
                                 textAlign = TextAlign.Center
                             )
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                "Токен сохраняется после перезапуска приложения: клиент может " +
+                                    "подключаться по нему снова без нового сканирования.",
+                                style = MaterialTheme.typography.bodySmall,
+                                textAlign = TextAlign.Center
+                            )
+                            TextButton(onClick = { showResetTokenDialog = true }) {
+                                Text("Сбросить токен")
+                            }
                         }
                     }
                 }
@@ -258,6 +285,28 @@ fun ObserverScreen(
 
             Spacer(Modifier.height(24.dp))
         }
+    }
+
+    if (showResetTokenDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetTokenDialog = false },
+            title = { Text("Сбросить токен?") },
+            text = {
+                Text(
+                    "Старый токен и QR-код перестанут работать. Клиенту нужно будет " +
+                        "отсканировать новый QR-код."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showResetTokenDialog = false
+                    viewModel.resetToken(context)
+                }) { Text("Сбросить") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetTokenDialog = false }) { Text("Отмена") }
+            }
+        )
     }
 
     if (showVendorDialog) {

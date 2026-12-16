@@ -1,12 +1,15 @@
 package Code_SyS.videomonitor.client
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,13 +44,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import Code_SyS.videomonitor.protocol.QrCodec
+import Code_SyS.videomonitor.ui.PermissionNotice
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.delay
@@ -77,8 +85,32 @@ fun ClientScreen(
     val talking by viewModel.talking.collectAsStateWithLifecycle()
     val mediaError by viewModel.mediaError.collectAsStateWithLifecycle()
     val volumeLevel by viewModel.volumeLevel.collectAsStateWithLifecycle()
+    val savedConnection by viewModel.savedConnection.collectAsStateWithLifecycle()
 
     var message by remember { mutableStateOf<String?>(null) }
+    var fullscreen by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = fullscreen) { fullscreen = false }
+
+    LaunchedEffect(mediaActive) {
+        if (!mediaActive) fullscreen = false
+    }
+
+    val view = LocalView.current
+    DisposableEffect(fullscreen) {
+        val window = (view.context as? Activity)?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        if (fullscreen) {
+            controller?.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller?.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+        onDispose {
+            if (fullscreen) controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
 
     val scanLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         val contents = result.contents
@@ -149,6 +181,12 @@ fun ClientScreen(
         }
     }
 
+    val requiredPermissions = buildList {
+        add(Manifest.permission.CAMERA)
+        add(Manifest.permission.RECORD_AUDIO)
+        if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+    }
+
     LaunchedEffect(alertText) {
         if (alertText != null) {
             delay(8_000)
@@ -156,6 +194,7 @@ fun ClientScreen(
         }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
         Column(
             modifier = Modifier
@@ -166,6 +205,8 @@ fun ClientScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("Режим клиента", style = MaterialTheme.typography.headlineSmall)
+
+            PermissionNotice(permissions = requiredPermissions, context = context)
 
             alertText?.let { text ->
                 Card(
@@ -197,13 +238,29 @@ fun ClientScreen(
 
             when (val current = state) {
                 ClientState.Idle -> {
-                    Text(
-                        "Отсканируйте QR-код, показанный на телефоне-наблюдателе. " +
-                            "Оба устройства должны быть в одной Wi-Fi-сети.",
-                        style = MaterialTheme.typography.bodyMedium
-                    )
-                    Button(onClick = { startScan() }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Сканировать QR-код")
+                    if (savedConnection != null) {
+                        Text(
+                            "Сохранённое подключение: ${savedConnection!!.host}:${savedConnection!!.port}",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Button(
+                            onClick = { viewModel.connect(savedConnection!!) },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Подключиться к камере") }
+                        Spacer(Modifier.height(4.dp))
+                        OutlinedButton(
+                            onClick = { startScan() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Сканировать QR-код заново") }
+                    } else {
+                        Text(
+                            "Отсканируйте QR-код, показанный на телефоне-наблюдателе. " +
+                                "Оба устройства должны быть в одной Wi-Fi-сети.",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Button(onClick = { startScan() }, modifier = Modifier.fillMaxWidth()) {
+                            Text("Сканировать QR-код")
+                        }
                     }
                     Spacer(Modifier.height(8.dp))
                 }
@@ -290,7 +347,22 @@ fun ClientScreen(
                             )
                             Spacer(Modifier.height(8.dp))
                             if (mediaActive) {
-                                VideoPreview(viewModel)
+                                if (fullscreen) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(220.dp)
+                                            .background(Color.Black)
+                                    )
+                                } else {
+                                    VideoPreview(
+                                        viewModel = viewModel,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(220.dp),
+                                        onClick = { fullscreen = true }
+                                    )
+                                }
                                 Spacer(Modifier.height(8.dp))
                                 Text(
                                     "Уровень звука у наблюдателя: $volumeLevel%",
@@ -407,10 +479,23 @@ fun ClientScreen(
             Spacer(Modifier.height(24.dp))
         }
     }
+
+    if (fullscreen && mediaActive) {
+        VideoPreview(
+            viewModel = viewModel,
+            modifier = Modifier.fillMaxSize(),
+            onClick = { fullscreen = false }
+        )
+    }
+    }
 }
 
 @Composable
-private fun VideoPreview(viewModel: ClientViewModel) {
+private fun VideoPreview(
+    viewModel: ClientViewModel,
+    modifier: Modifier,
+    onClick: () -> Unit
+) {
     val eglBase = remember { EglBase.create() }
     var renderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
 
@@ -425,10 +510,9 @@ private fun VideoPreview(viewModel: ClientViewModel) {
                 viewModel.onRendererReady(this)
             }
         },
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(220.dp)
+        modifier = modifier
             .background(Color.Black)
+            .clickable(onClick = onClick)
     )
 
     DisposableEffect(Unit) {

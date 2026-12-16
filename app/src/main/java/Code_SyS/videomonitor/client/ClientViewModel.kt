@@ -90,6 +90,9 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     private val _volumeLevel = MutableStateFlow(0)
     val volumeLevel: StateFlow<Int> = _volumeLevel.asStateFlow()
 
+    private val _savedConnection = MutableStateFlow<ConnectionInfo?>(null)
+    val savedConnection: StateFlow<ConnectionInfo?> = _savedConnection.asStateFlow()
+
     val alertSound: StateFlow<Boolean> = settings.alertSound.stateIn(
         viewModelScope, SharingStarted.Eagerly, true
     )
@@ -102,6 +105,10 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     private val mediaAutoRestart = MediaAutoRestart()
 
     init {
+        viewModelScope.launch {
+            settings.savedConnection.collect { _savedConnection.value = it }
+        }
+
         viewModelScope.launch {
             manager.messages.collect { env ->
                 when (env.type) {
@@ -118,6 +125,18 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
                     MsgType.BATTERY -> {
                         _batteryPercent.value = env.payload["percent"]?.toIntOrNull()
                         _batteryCharging.value = env.payload["charging"].toBoolean()
+                    }
+                    MsgType.ANSWER -> {
+                        val sdp = env.payload["sdp"] ?: return@collect
+                        mediaSession?.handleAnswer(sdp)
+                    }
+                    MsgType.ICE -> {
+                        val candidate = env.payload["candidate"] ?: return@collect
+                        mediaSession?.handleIce(
+                            sdpMid = env.payload["sdpMid"].orEmpty(),
+                            sdpMLineIndex = env.payload["sdpMLineIndex"]?.toIntOrNull() ?: 0,
+                            candidate = candidate
+                        )
                     }
                     MsgType.TORCH_STATE -> {
                         val ok = env.payload["ok"].toBoolean()
@@ -151,6 +170,8 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun connect(info: ConnectionInfo) {
+        // Запоминаем подключение: по нему можно подключаться снова без сканирования QR.
+        viewModelScope.launch { settings.saveConnection(info) }
         mediaAutoRestart.newConnection()
         closeMediaSession()
         _alertText.value = null
@@ -240,8 +261,11 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onRendererReleased(view: SurfaceViewRenderer) {
-        if (renderer === view) renderer = null
-        mediaSession?.attachRenderer(null)
+        // Старый renderer мог быть уже заменён новым (например, при переходе в полноэкранный режим).
+        if (renderer === view) {
+            renderer = null
+            mediaSession?.attachRenderer(null)
+        }
     }
 
     fun setAlertSound(enabled: Boolean) {

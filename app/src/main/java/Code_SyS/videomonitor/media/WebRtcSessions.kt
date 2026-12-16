@@ -3,6 +3,7 @@ package Code_SyS.videomonitor.media
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioManager
 import androidx.core.content.ContextCompat
 import Code_SyS.videomonitor.protocol.MsgType
 import kotlinx.coroutines.CoroutineScope
@@ -13,8 +14,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
-import org.webrtc.Camera2Enumerator
-import org.webrtc.CameraVideoCapturer
 import org.webrtc.DataChannel
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
@@ -56,8 +55,11 @@ class ObserverMediaSession(
     private var audioTrack: AudioTrack? = null
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
-    private var videoCapturer: CameraVideoCapturer? = null
+    private var cameraCapturer: ObserverCameraCapturer? = null
     private var surfaceHelper: SurfaceTextureHelper? = null
+    private val audioManager by lazy {
+        context.applicationContext.getSystemService(AudioManager::class.java)
+    }
 
     private val pendingRemoteIce = mutableListOf<IceCandidate>()
     @Volatile
@@ -77,6 +79,8 @@ class ObserverMediaSession(
             return
         }
         pc = peer
+
+        routeAudioForCall()
 
         runCatching {
             val src = resources.factory.createAudioSource(MediaConstraints())
@@ -144,24 +148,36 @@ class ObserverMediaSession(
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
             != PackageManager.PERMISSION_GRANTED
         ) return null
-        if (!Camera2Enumerator.isSupported(context)) return null
         return runCatching {
-            val enumerator = Camera2Enumerator(context)
-            val name = enumerator.deviceNames.firstOrNull { enumerator.isBackFacing(it) }
-                ?: enumerator.deviceNames.firstOrNull()
-                ?: return null
-            val capturer = enumerator.createCapturer(name, null)
-            val source = resources.factory.createVideoSource(capturer.isScreencast)
+            val capturer = ObserverCameraCapturer(context, onLog)
+            val source = resources.factory.createVideoSource(false)
             val helper = SurfaceTextureHelper.create("ObserverCamera", resources.eglBase.eglBaseContext)
             capturer.initialize(helper, context, source.capturerObserver)
             capturer.startCapture(640, 480, 15)
-            videoCapturer = capturer
+            cameraCapturer = capturer
             videoSource = source
             surfaceHelper = helper
             resources.factory.createVideoTrack("observer-video", source)
         }.onFailure {
             onLog("Камера недоступна: ${it.message}")
         }.getOrNull()
+    }
+
+    /** Фонарик во время передачи видео: включается в сеансе камеры. */
+    fun setTorch(on: Boolean): Boolean = cameraCapturer?.setTorch(on) == true
+
+    private fun routeAudioForCall() {
+        runCatching {
+            audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+            audioManager?.isSpeakerphoneOn = true
+        }.onFailure { onLog("Не удалось переключить аудиовыход: ${it.message}") }
+    }
+
+    private fun restoreAudioRoute() {
+        runCatching {
+            audioManager?.isSpeakerphoneOn = false
+            audioManager?.mode = AudioManager.MODE_NORMAL
+        }
     }
 
     private fun startStatsLoop(peer: PeerConnection) {
@@ -215,11 +231,12 @@ class ObserverMediaSession(
         closed = true
         statsJob?.cancel()
         statsJob = null
-        runCatching { videoCapturer?.stopCapture() }
-        runCatching { videoCapturer?.dispose() }
-        videoCapturer = null
+        runCatching { cameraCapturer?.stopCapture() }
+        runCatching { cameraCapturer?.dispose() }
+        cameraCapturer = null
         runCatching { surfaceHelper?.dispose() }
         surfaceHelper = null
+        restoreAudioRoute()
         runCatching { videoTrack?.dispose() }
         videoTrack = null
         runCatching { videoSource?.dispose() }
