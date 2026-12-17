@@ -10,6 +10,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,6 +57,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import Code_SyS.videomonitor.protocol.QrCodec
 import Code_SyS.videomonitor.ui.PermissionNotice
+import Code_SyS.videomonitor.ui.SettingsScreen
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.delay
@@ -78,8 +80,12 @@ fun ClientScreen(
     val torchOn by viewModel.torchOn.collectAsStateWithLifecycle()
     val torchError by viewModel.torchError.collectAsStateWithLifecycle()
     val alertText by viewModel.alertText.collectAsStateWithLifecycle()
+    val alertsEnabled by viewModel.alertsEnabled.collectAsStateWithLifecycle()
     val alertSound by viewModel.alertSound.collectAsStateWithLifecycle()
     val alertVibrate by viewModel.alertVibrate.collectAsStateWithLifecycle()
+    val cameras by viewModel.cameras.collectAsStateWithLifecycle()
+    val selectedCameraId by viewModel.selectedCameraId.collectAsStateWithLifecycle()
+    val cameraError by viewModel.cameraError.collectAsStateWithLifecycle()
     val mediaActive by viewModel.mediaActive.collectAsStateWithLifecycle()
     val mediaStatus by viewModel.mediaStatus.collectAsStateWithLifecycle()
     val talking by viewModel.talking.collectAsStateWithLifecycle()
@@ -89,6 +95,7 @@ fun ClientScreen(
 
     var message by remember { mutableStateOf<String?>(null) }
     var fullscreen by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
 
     BackHandler(enabled = fullscreen) { fullscreen = false }
 
@@ -194,6 +201,15 @@ fun ClientScreen(
         }
     }
 
+    if (showSettings) {
+        SettingsScreen(
+            role = "client",
+            onBack = { showSettings = false },
+            onVideoQualityChange = { viewModel.setVideoQuality(it) }
+        )
+        return
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
     Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
         Column(
@@ -204,7 +220,17 @@ fun ClientScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Режим клиента", style = MaterialTheme.typography.headlineSmall)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Режим клиента",
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { showSettings = true }) { Text("Настройки") }
+            }
 
             PermissionNotice(permissions = requiredPermissions, context = context)
 
@@ -282,9 +308,15 @@ fun ClientScreen(
                         )
                     }
                     Text(
-                        "Проверьте, что наблюдатель запущен и устройства в одной Wi-Fi-сети.",
+                        "Проверьте, что наблюдатель запущен и устройства в одной Wi-Fi-сети. " +
+                            "Подключение восстановится автоматически.",
                         style = MaterialTheme.typography.bodySmall
                     )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = { viewModel.disconnect() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("Отключиться") }
                 }
 
                 is ClientState.Error -> {
@@ -346,6 +378,34 @@ fun ClientScreen(
                                 }
                             )
                             Spacer(Modifier.height(8.dp))
+                            if (cameras.isNotEmpty()) {
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    "Камера наблюдателя",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    cameras.forEach { camera ->
+                                        if (camera.id == selectedCameraId) {
+                                            Button(onClick = { viewModel.setCamera(camera.id) }) {
+                                                Text(camera.name)
+                                            }
+                                        } else {
+                                            OutlinedButton(
+                                                onClick = { viewModel.setCamera(camera.id) }
+                                            ) { Text(camera.name) }
+                                        }
+                                    }
+                                }
+                                cameraError?.let { error ->
+                                    Text(error, color = MaterialTheme.colorScheme.error)
+                                }
+                            }
                             if (mediaActive) {
                                 if (fullscreen) {
                                     Box(
@@ -438,6 +498,23 @@ fun ClientScreen(
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(16.dp)) {
                             Text("Уведомления о громком звуке", style = MaterialTheme.typography.titleMedium)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(Modifier.weight(1f)) {
+                                    Text("Предупреждения")
+                                    Text(
+                                        "Получать уведомления о громком звуке и движении",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = alertsEnabled,
+                                    onCheckedChange = { viewModel.setAlertsEnabled(it) }
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.CenterVertically

@@ -10,8 +10,11 @@ import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -28,19 +31,23 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -48,6 +55,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import Code_SyS.videomonitor.protocol.QrCodec
 import Code_SyS.videomonitor.ui.PermissionNotice
 import Code_SyS.videomonitor.ui.QrBitmap
+import Code_SyS.videomonitor.ui.SettingsScreen
+import org.webrtc.EglBase
+import org.webrtc.RendererCommon
+import org.webrtc.SurfaceViewRenderer
 import kotlin.math.roundToInt
 
 private fun hasPermission(context: Context, permission: String): Boolean =
@@ -61,9 +72,14 @@ fun ObserverScreen(
     val context = LocalContext.current
     val state by viewModel.sessionState.collectAsStateWithLifecycle()
     val threshold by viewModel.thresholdPercent.collectAsStateWithLifecycle()
+    val alertsEnabled by viewModel.alertsEnabled.collectAsStateWithLifecycle()
+    val cameras by LocalPreview.cameras.collectAsStateWithLifecycle()
+    val selectedCameraId by LocalPreview.selectedCameraId.collectAsStateWithLifecycle()
+    var previewEnabled by remember { mutableStateOf(false) }
     var permissionError by remember { mutableStateOf<String?>(null) }
     var showVendorDialog by remember { mutableStateOf(false) }
     var showResetTokenDialog by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
     var ignoringBattery by remember { mutableStateOf(viewModel.isIgnoringBatteryOptimizations(context)) }
 
     LifecycleResumeEffect(Unit) {
@@ -119,6 +135,11 @@ fun ObserverScreen(
 
     val active = state is SessionState.Waiting || state is SessionState.ClientConnected
 
+    if (showSettings) {
+        SettingsScreen(role = "observer", onBack = { showSettings = false })
+        return
+    }
+
     Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
         Column(
             modifier = Modifier
@@ -128,7 +149,17 @@ fun ObserverScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("Режим наблюдателя", style = MaterialTheme.typography.headlineSmall)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Режим наблюдателя",
+                    style = MaterialTheme.typography.headlineSmall,
+                    modifier = Modifier.weight(1f)
+                )
+                TextButton(onClick = { showSettings = true }) { Text("Настройки") }
+            }
             Text(
                 "Телефон слушает громкость и передаёт видео/аудио клиенту по локальной сети.",
                 style = MaterialTheme.typography.bodySmall
@@ -236,18 +267,89 @@ fun ObserverScreen(
                 }
             }
 
+            if (active) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Просмотр камеры", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "Показывает видео с камеры на этом телефоне — удобно выставить камеру.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = previewEnabled,
+                                onCheckedChange = { previewEnabled = it }
+                            )
+                        }
+                        if (previewEnabled) {
+                            Spacer(Modifier.height(8.dp))
+                            ObserverPreviewView(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(220.dp)
+                            )
+                            if (cameras.size > 1) {
+                                Spacer(Modifier.height(8.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    cameras.forEach { camera ->
+                                        if (camera.id == selectedCameraId) {
+                                            Button(onClick = { viewModel.selectCamera(camera.id) }) {
+                                                Text(camera.name)
+                                            }
+                                        } else {
+                                            OutlinedButton(
+                                                onClick = { viewModel.selectCamera(camera.id) }
+                                            ) { Text(camera.name) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(16.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Предупреждения", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "Уведомления клиенту о громком звуке и движении",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = alertsEnabled,
+                            onCheckedChange = { viewModel.setAlertsEnabled(it) }
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
                     Text("Порог громкости", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Клиент получит уведомление, если сглаженный уровень звука выше $threshold%.",
+                        "Клиент получит уведомление, если сглаженный уровень звука выше $threshold%. " +
+                            "Повысьте порог, чтобы предупреждений было меньше.",
                         style = MaterialTheme.typography.bodySmall
                     )
                     Slider(
                         value = threshold.toFloat(),
                         onValueChange = { viewModel.setThreshold(it.roundToInt()) },
-                        valueRange = 5f..50f,
-                        steps = 8,
+                        valueRange = 1f..100f,
                         modifier = Modifier.fillMaxWidth()
                     )
                 }
@@ -335,6 +437,37 @@ fun ObserverScreen(
                 TextButton(onClick = { showVendorDialog = false }) { Text("Закрыть") }
             }
         )
+    }
+}
+
+@Composable
+private fun ObserverPreviewView(modifier: Modifier) {
+    val eglBase = remember { EglBase.create() }
+    var renderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
+
+    AndroidView(
+        factory = { ctx ->
+            SurfaceViewRenderer(ctx).apply {
+                init(eglBase.eglBaseContext, null)
+                setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
+                setEnableHardwareScaler(true)
+                setMirror(false)
+                renderer = this
+                LocalPreview.sink = this
+            }
+        },
+        modifier = modifier.background(Color.Black)
+    )
+
+    DisposableEffect(Unit) {
+        LocalPreview.visible.value = true
+        onDispose {
+            LocalPreview.visible.value = false
+            if (LocalPreview.sink === renderer) LocalPreview.sink = null
+            renderer?.let { runCatching { it.release() } }
+            renderer = null
+            runCatching { eglBase.release() }
+        }
     }
 }
 

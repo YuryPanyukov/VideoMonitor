@@ -25,6 +25,12 @@ class SettingsRepository(private val context: Context) {
         val OBSERVER_TOKEN = stringPreferencesKey("observer_token")
         val OBSERVER_PORT = intPreferencesKey("observer_port")
         val SAVED_CONNECTION = stringPreferencesKey("saved_connection")
+        val VIDEO_QUALITY = stringPreferencesKey("video_quality")
+        val ONBOARDING_DONE = booleanPreferencesKey("onboarding_done")
+        val MOTION_DETECTION = booleanPreferencesKey("motion_detection")
+        val EVENT_RECORDING = booleanPreferencesKey("event_recording")
+        val ALERTS_ENABLED = booleanPreferencesKey("alerts_enabled")
+        val OBSERVER_CAMERA_ID = stringPreferencesKey("observer_camera_id")
     }
 
     /** "" — роль ещё не выбрана, "observer" / "client". */
@@ -38,6 +44,36 @@ class SettingsRepository(private val context: Context) {
     val alertSound: Flow<Boolean> = context.dataStore.data.map { it[Keys.ALERT_SOUND] ?: true }
 
     val alertVibrate: Flow<Boolean> = context.dataStore.data.map { it[Keys.ALERT_VIBRATE] ?: true }
+
+    /** Качество видео, которое наблюдатель передаёт клиенту. */
+    val videoQuality: Flow<VideoQuality> = context.dataStore.data.map {
+        VideoQuality.fromKey(it[Keys.VIDEO_QUALITY]) ?: DEFAULT_VIDEO_QUALITY
+    }
+
+    /** Показывать ли обучение при старте (пока пользователь его не прошёл). */
+    val onboardingDone: Flow<Boolean> = context.dataStore.data.map {
+        it[Keys.ONBOARDING_DONE] ?: false
+    }
+
+    /** Детекция движения на наблюдателе. */
+    val motionDetection: Flow<Boolean> = context.dataStore.data.map {
+        it[Keys.MOTION_DETECTION] ?: true
+    }
+
+    /** Предупреждения о громком звуке и движении (главный переключатель). */
+    val alertsEnabled: Flow<Boolean> = context.dataStore.data.map {
+        it[Keys.ALERTS_ENABLED] ?: true
+    }
+
+    /** Выбранная камера наблюдателя (id из CameraManager). */
+    val observerCameraId: Flow<String> = context.dataStore.data.map {
+        it[Keys.OBSERVER_CAMERA_ID] ?: ""
+    }
+
+    /** Запись коротких клипов при движении или громком звуке. */
+    val eventRecording: Flow<Boolean> = context.dataStore.data.map {
+        it[Keys.EVENT_RECORDING] ?: true
+    }
 
     /** Последнее отсканированное подключение к камере. */
     val savedConnection: Flow<ConnectionInfo?> = context.dataStore.data.map { prefs ->
@@ -58,6 +94,30 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAlertVibrate(enabled: Boolean) {
         context.dataStore.edit { it[Keys.ALERT_VIBRATE] = enabled }
+    }
+
+    suspend fun setVideoQuality(quality: VideoQuality) {
+        context.dataStore.edit { it[Keys.VIDEO_QUALITY] = quality.key }
+    }
+
+    suspend fun setOnboardingDone(done: Boolean) {
+        context.dataStore.edit { it[Keys.ONBOARDING_DONE] = done }
+    }
+
+    suspend fun setMotionDetection(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.MOTION_DETECTION] = enabled }
+    }
+
+    suspend fun setEventRecording(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.EVENT_RECORDING] = enabled }
+    }
+
+    suspend fun setAlertsEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.ALERTS_ENABLED] = enabled }
+    }
+
+    suspend fun setObserverCameraId(id: String) {
+        context.dataStore.edit { it[Keys.OBSERVER_CAMERA_ID] = id }
     }
 
     /** Токен наблюдателя. Создаётся один раз и хранится до явного сброса. */
@@ -89,5 +149,6 @@ class SettingsRepository(private val context: Context) {
 
     companion object {
         const val DEFAULT_THRESHOLD = 15
+        val DEFAULT_VIDEO_QUALITY = VideoQuality.MEDIUM
     }
 }

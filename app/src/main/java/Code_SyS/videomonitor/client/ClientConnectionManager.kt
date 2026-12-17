@@ -41,7 +41,11 @@ sealed interface ClientState {
 
 class ClientConnectionManager(
     private val scope: CoroutineScope,
-    private val policyFactory: () -> BackoffPolicy = { BackoffPolicy() },
+    // Автопереподключение без ограничения числа попыток: ждём до 10 с между попытками,
+    // пока пользователь не нажмёт «Отключиться».
+    private val policyFactory: () -> BackoffPolicy = {
+        BackoffPolicy(initialMs = 1_000, maxMs = 10_000, maxAttempts = Int.MAX_VALUE)
+    },
     private val pingIntervalMs: Long = PING_INTERVAL_MS
 ) {
     private val _state = MutableStateFlow<ClientState>(ClientState.Idle)

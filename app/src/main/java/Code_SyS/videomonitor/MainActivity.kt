@@ -15,6 +15,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import Code_SyS.videomonitor.client.ClientScreen
 import Code_SyS.videomonitor.observer.ObserverScreen
+import Code_SyS.videomonitor.ui.OnboardingScreen
 import Code_SyS.videomonitor.ui.RoleSelectionScreen
 import Code_SyS.videomonitor.ui.theme.VideoMonitorTheme
 
@@ -33,15 +34,23 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun RadioNannyRoot(appViewModel: AppViewModel = viewModel()) {
     val role by appViewModel.role.collectAsStateWithLifecycle()
-    when (role) {
-        AppViewModel.LOADING -> {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator()
-            }
+    val onboardingDone by appViewModel.onboardingDone.collectAsStateWithLifecycle()
+    when (onboardingDone) {
+        null -> LoadingScreen()
+        false -> OnboardingScreen(onFinish = { appViewModel.setOnboardingDone(true) })
+        true -> when (role) {
+            AppViewModel.LOADING -> LoadingScreen()
+            "" -> RoleSelectionScreen(onSelectRole = { appViewModel.setRole(it) })
+            "observer" -> ObserverScreen(onChangeRole = { appViewModel.setRole("") })
+            "client" -> ClientScreen(onChangeRole = { appViewModel.setRole("") })
+            else -> RoleSelectionScreen(onSelectRole = { appViewModel.setRole(it) })
         }
-        "" -> RoleSelectionScreen(onSelectRole = { appViewModel.setRole(it) })
-        "observer" -> ObserverScreen(onChangeRole = { appViewModel.setRole("") })
-        "client" -> ClientScreen(onChangeRole = { appViewModel.setRole("") })
-        else -> RoleSelectionScreen(onSelectRole = { appViewModel.setRole(it) })
+    }
+}
+
+@Composable
+private fun LoadingScreen() {
+    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        CircularProgressIndicator()
     }
 }

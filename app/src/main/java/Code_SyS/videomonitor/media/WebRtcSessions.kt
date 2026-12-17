@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioManager
 import androidx.core.content.ContextCompat
+import Code_SyS.videomonitor.data.VideoQuality
 import Code_SyS.videomonitor.protocol.MsgType
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,11 +24,13 @@ import org.webrtc.PeerConnection
 import org.webrtc.RTCStatsCollectorCallback
 import org.webrtc.RTCStatsReport
 import org.webrtc.RtpReceiver
+import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
 import org.webrtc.SdpObserver
 import org.webrtc.SessionDescription
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
+import org.webrtc.VideoSink
 import org.webrtc.VideoSource
 import org.webrtc.VideoTrack
 
@@ -47,7 +50,11 @@ class ObserverMediaSession(
     private val scope: CoroutineScope,
     private val onSignal: (String, Map<String, String>) -> Unit,
     private val onAudioLevel: (Double) -> Unit,
-    private val onLog: (String) -> Unit = {}
+    private val onLog: (String) -> Unit = {},
+    private val motionDetectionEnabled: () -> Boolean = { false },
+    private val onMotion: () -> Unit = {},
+    private val previewSinkProvider: () -> VideoSink? = { null },
+    private val preferredCameraId: () -> String? = { null }
 ) {
     private val resources = WebRtcCore.createResources(context)
     private var pc: PeerConnection? = null
@@ -55,6 +62,7 @@ class ObserverMediaSession(
     private var audioTrack: AudioTrack? = null
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
+    private var videoSender: RtpSender? = null
     private var cameraCapturer: ObserverCameraCapturer? = null
     private var surfaceHelper: SurfaceTextureHelper? = null
     private val audioManager by lazy {
@@ -67,6 +75,8 @@ class ObserverMediaSession(
     private var statsJob: Job? = null
     @Volatile
     private var closed = false
+    @Volatile
+    private var desiredQuality: VideoQuality = VideoQuality.MEDIUM
 
     fun startWithOffer(offerSdp: String) {
         if (closed) return
@@ -93,7 +103,8 @@ class ObserverMediaSession(
         val cameraTrack = createCameraTrack()
         if (cameraTrack != null) {
             videoTrack = cameraTrack
-            peer.addTrack(cameraTrack)
+            videoSender = peer.addTrack(cameraTrack)
+            applyVideoQuality(desiredQuality)
         }
 
         val offer = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
@@ -107,6 +118,7 @@ class ObserverMediaSession(
                         peer.setLocalDescription(object : SimpleSdpObserver() {
                             override fun onSetSuccess() {
                                 onSignal(MsgType.ANSWER, mapOf("sdp" to sdp.description))
+                                applyVideoQuality(desiredQuality)
                                 startStatsLoop(peer)
                             }
 
@@ -149,7 +161,15 @@ class ObserverMediaSession(
             != PackageManager.PERMISSION_GRANTED
         ) return null
         return runCatching {
-            val capturer = ObserverCameraCapturer(context, onLog)
+            val capturer = ObserverCameraCapturer(
+                context = context,
+                eglContext = resources.eglBase.eglBaseContext,
+                onLog = onLog,
+                motionDetectionEnabled = motionDetectionEnabled,
+                onMotion = onMotion,
+                previewSinkProvider = previewSinkProvider,
+                initialCameraId = preferredCameraId()
+            )
             val source = resources.factory.createVideoSource(false)
             val helper = SurfaceTextureHelper.create("ObserverCamera", resources.eglBase.eglBaseContext)
             capturer.initialize(helper, context, source.capturerObserver)
@@ -165,6 +185,35 @@ class ObserverMediaSession(
 
     /** Фонарик во время передачи видео: включается в сеансе камеры. */
     fun setTorch(on: Boolean): Boolean = cameraCapturer?.setTorch(on) == true
+
+    /** Переключение камеры на ходу (без разрыва медиа-сессии). */
+    fun switchCamera(id: String?): Boolean = cameraCapturer?.switchCamera(id) == true
+
+    val activeCameraId: String? get() = cameraCapturer?.activeCameraId
+
+    /** Записывает короткий клип по событию (движение или громкий звук). */
+    fun recordEventClip(file: java.io.File, durationMs: Long, onFinished: (Boolean) -> Unit) {
+        val capturer = cameraCapturer
+        if (capturer == null) {
+            onFinished(false)
+            return
+        }
+        capturer.recordClip(file, durationMs, onFinished)
+    }
+
+    /** Применяет пресет качества к видеокодеру (битрейт и масштаб). */
+    fun applyVideoQuality(quality: VideoQuality) {
+        desiredQuality = quality
+        val sender = videoSender ?: return
+        runCatching {
+            val params = sender.parameters
+            params.encodings.forEach { encoding ->
+                encoding.maxBitrateBps = quality.maxBitrateBps
+                encoding.scaleResolutionDownBy = quality.scaleResolutionDownBy
+            }
+            sender.setParameters(params)
+        }.onFailure { onLog("Не удалось применить качество видео: ${it.message}") }
+    }
 
     private fun routeAudioForCall() {
         runCatching {

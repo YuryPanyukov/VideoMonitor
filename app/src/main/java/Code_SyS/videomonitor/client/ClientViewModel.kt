@@ -5,8 +5,13 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import Code_SyS.videomonitor.RadioNannyApp
+import Code_SyS.videomonitor.data.SettingsRepository
+import Code_SyS.videomonitor.data.VideoQuality
+import Code_SyS.videomonitor.media.CameraCatalog
+import Code_SyS.videomonitor.media.CameraOption
 import Code_SyS.videomonitor.media.ClientMediaSession
 import Code_SyS.videomonitor.notify.AlertNotifier
+import Code_SyS.videomonitor.protocol.AlertKind
 import Code_SyS.videomonitor.protocol.ConnectionInfo
 import Code_SyS.videomonitor.protocol.MsgType
 import kotlinx.coroutines.CoroutineScope
@@ -93,11 +98,26 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     private val _savedConnection = MutableStateFlow<ConnectionInfo?>(null)
     val savedConnection: StateFlow<ConnectionInfo?> = _savedConnection.asStateFlow()
 
+    private val _cameras = MutableStateFlow<List<CameraOption>>(emptyList())
+    val cameras: StateFlow<List<CameraOption>> = _cameras.asStateFlow()
+
+    private val _selectedCameraId = MutableStateFlow("")
+    val selectedCameraId: StateFlow<String> = _selectedCameraId.asStateFlow()
+
+    private val _cameraError = MutableStateFlow<String?>(null)
+    val cameraError: StateFlow<String?> = _cameraError.asStateFlow()
+
+    val alertsEnabled: StateFlow<Boolean> = settings.alertsEnabled.stateIn(
+        viewModelScope, SharingStarted.Eagerly, true
+    )
     val alertSound: StateFlow<Boolean> = settings.alertSound.stateIn(
         viewModelScope, SharingStarted.Eagerly, true
     )
     val alertVibrate: StateFlow<Boolean> = settings.alertVibrate.stateIn(
         viewModelScope, SharingStarted.Eagerly, true
+    )
+    val videoQuality: StateFlow<VideoQuality> = settings.videoQuality.stateIn(
+        viewModelScope, SharingStarted.Eagerly, SettingsRepository.DEFAULT_VIDEO_QUALITY
     )
 
     private var mediaSession: ClientMediaSession? = null
@@ -113,10 +133,36 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
             manager.messages.collect { env ->
                 when (env.type) {
                     MsgType.ALERT -> {
-                        val level = env.payload["level"]?.toIntOrNull() ?: 0
-                        _alertText.value = "Громкий звук у наблюдателя: $level%"
-                        runCatching {
-                            notifier.notifyVolumeAlert(level, alertSound.value, alertVibrate.value)
+                        if (!alertsEnabled.value) return@collect
+                        if (env.payload["kind"] == AlertKind.MOTION) {
+                            _alertText.value = "Движение в кадре"
+                            runCatching {
+                                notifier.notifyMotionAlert(alertSound.value, alertVibrate.value)
+                            }
+                        } else {
+                            val level = env.payload["level"]?.toIntOrNull() ?: 0
+                            _alertText.value = "Громкий звук у наблюдателя: $level%"
+                            runCatching {
+                                notifier.notifyVolumeAlert(level, alertSound.value, alertVibrate.value)
+                            }
+                        }
+                    }
+                    MsgType.CAMERAS -> {
+                        _cameras.value = CameraCatalog.decodePayload(env.payload)
+                        env.payload["selected"]?.takeIf { it.isNotBlank() }?.let {
+                            _selectedCameraId.value = it
+                        }
+                        _cameraError.value = null
+                    }
+                    MsgType.CAMERA_STATE -> {
+                        if (env.payload["ok"].toBoolean()) {
+                            env.payload["id"]?.takeIf { it.isNotBlank() }?.let {
+                                _selectedCameraId.value = it
+                            }
+                            _cameraError.value = null
+                        } else {
+                            _cameraError.value = env.payload["error"]?.takeIf { it.isNotBlank() }
+                                ?: "Не удалось переключить камеру"
                         }
                     }
                     MsgType.LEVEL -> {
@@ -158,6 +204,11 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
                 val shouldResumeMedia = mediaAutoRestart.onState(st is ClientState.Connected)
                 if (st is ClientState.Connected) {
                     if (shouldResumeMedia) startMediaInternal()
+                    // Сообщаем наблюдателю текущее качество видео при каждом подключении.
+                    manager.send(
+                        MsgType.SET_VIDEO_QUALITY,
+                        mapOf("quality" to videoQuality.value.key)
+                    )
                 } else {
                     closeMediaSession()
                     _batteryPercent.value = null
@@ -178,6 +229,9 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         _torchError.value = null
         _mediaError.value = null
         _batteryPercent.value = null
+        _cameras.value = emptyList()
+        _selectedCameraId.value = ""
+        _cameraError.value = null
         manager.connect(info)
     }
 
@@ -266,6 +320,25 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
             renderer = null
             mediaSession?.attachRenderer(null)
         }
+    }
+
+    fun setVideoQuality(quality: VideoQuality) {
+        viewModelScope.launch {
+            settings.setVideoQuality(quality)
+            if (state.value is ClientState.Connected) {
+                manager.send(MsgType.SET_VIDEO_QUALITY, mapOf("quality" to quality.key))
+            }
+        }
+    }
+
+    fun setCamera(id: String) {
+        _cameraError.value = null
+        manager.send(MsgType.SET_CAMERA, mapOf("id" to id))
+    }
+
+    fun setAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch { settings.setAlertsEnabled(enabled) }
+        if (!enabled) clearAlert()
     }
 
     fun setAlertSound(enabled: Boolean) {

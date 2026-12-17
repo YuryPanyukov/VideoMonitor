@@ -18,8 +18,19 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         initialValue = LOADING
     )
 
+    /** null — ещё читаем настройки; false — обучение не пройдено. */
+    val onboardingDone: StateFlow<Boolean?> = settings.onboardingDone.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = null
+    )
+
     fun setRole(role: String) {
         viewModelScope.launch { settings.setRole(role) }
+    }
+
+    fun setOnboardingDone(done: Boolean) {
+        viewModelScope.launch { settings.setOnboardingDone(done) }
     }
 
     companion object {

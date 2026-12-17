@@ -28,8 +28,22 @@ class ObserverViewModel(app: Application) : AndroidViewModel(app) {
         initialValue = SettingsRepository.DEFAULT_THRESHOLD
     )
 
+    val alertsEnabled: StateFlow<Boolean> = settings.alertsEnabled.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = true
+    )
+
     fun setThreshold(percent: Int) {
         viewModelScope.launch { settings.setThresholdPercent(percent) }
+    }
+
+    fun setAlertsEnabled(enabled: Boolean) {
+        viewModelScope.launch { settings.setAlertsEnabled(enabled) }
+    }
+
+    fun selectCamera(id: String) {
+        viewModelScope.launch { settings.setObserverCameraId(id) }
     }
 
     fun startService(context: Context) {

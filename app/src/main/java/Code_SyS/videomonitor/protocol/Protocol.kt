@@ -31,6 +31,16 @@ object MsgType {
     const val BATTERY = "battery"
 
     const val MEDIA_STOP = "media_stop"
+    const val SET_VIDEO_QUALITY = "set_video_quality"
+
+    const val CAMERAS = "cameras"
+    const val SET_CAMERA = "set_camera"
+    const val CAMERA_STATE = "camera_state"
+}
+
+object AlertKind {
+    const val VOLUME = "volume"
+    const val MOTION = "motion"
 }
 
 object Protocol {

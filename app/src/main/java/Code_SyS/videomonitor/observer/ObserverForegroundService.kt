@@ -16,10 +16,16 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import Code_SyS.videomonitor.R
 import Code_SyS.videomonitor.RadioNannyApp
+import Code_SyS.videomonitor.data.VideoQuality
+import Code_SyS.videomonitor.media.CameraCatalog
+import Code_SyS.videomonitor.media.CameraOption
+import Code_SyS.videomonitor.media.ClipStorage
+import Code_SyS.videomonitor.media.ObserverCameraCapturer
 import Code_SyS.videomonitor.media.ObserverMediaSession
 import Code_SyS.videomonitor.network.NetworkUtils
 import Code_SyS.videomonitor.network.ServerEvent
 import Code_SyS.videomonitor.network.SignalingServer
+import Code_SyS.videomonitor.protocol.AlertKind
 import Code_SyS.videomonitor.protocol.ConnectionInfo
 import Code_SyS.videomonitor.protocol.MsgType
 import Code_SyS.videomonitor.session.VolumeAnalyzer
@@ -28,8 +34,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.webrtc.EglBase
+import org.webrtc.SurfaceTextureHelper
+import java.io.File
 
 class ObserverForegroundService : Service() {
 
@@ -41,6 +51,20 @@ class ObserverForegroundService : Service() {
     @Volatile
     private var thresholdPercent: Int = 15
     @Volatile
+    private var videoQuality: VideoQuality = VideoQuality.MEDIUM
+    @Volatile
+    private var motionDetection: Boolean = true
+    @Volatile
+    private var eventRecording: Boolean = true
+    @Volatile
+    private var alertsEnabled: Boolean = true
+    @Volatile
+    private var selectedCameraId: String = ""
+    private var cameras: List<CameraOption> = emptyList()
+    private var previewCapturer: ObserverCameraCapturer? = null
+    private var previewEgl: EglBase? = null
+    private var previewHelper: SurfaceTextureHelper? = null
+    @Volatile
     private var started = false
 
     override fun onCreate() {
@@ -50,6 +74,38 @@ class ObserverForegroundService : Service() {
             (application as RadioNannyApp).settings.thresholdPercent.collect {
                 thresholdPercent = it
             }
+        }
+        scope.launch {
+            (application as RadioNannyApp).settings.videoQuality.collect {
+                videoQuality = it
+                mediaSession?.applyVideoQuality(it)
+            }
+        }
+        scope.launch {
+            (application as RadioNannyApp).settings.motionDetection.collect {
+                motionDetection = it
+            }
+        }
+        scope.launch {
+            (application as RadioNannyApp).settings.eventRecording.collect {
+                eventRecording = it
+            }
+        }
+        scope.launch {
+            (application as RadioNannyApp).settings.alertsEnabled.collect {
+                alertsEnabled = it
+            }
+        }
+        scope.launch {
+            (application as RadioNannyApp).settings.observerCameraId.collect { id ->
+                selectedCameraId = id
+                applyCameraSelection(id)
+                LocalPreview.selectedCameraId.value = id
+                server?.let { srv -> scope.launch { sendCameraState(srv, id) } }
+            }
+        }
+        scope.launch {
+            LocalPreview.visible.collect { syncPreview() }
         }
     }
 
@@ -105,6 +161,18 @@ class ObserverForegroundService : Service() {
             val ip = NetworkUtils.localWifiIpv4()
                 ?: error("Нет подключения к Wi-Fi. Подключите телефон к локальной сети.")
             val info = ConnectionInfo(ip, port, token)
+
+            val cams = CameraCatalog.list(this)
+            cameras = cams
+            LocalPreview.cameras.value = cams
+            val stored = settings.observerCameraId.first()
+            val initialCamera = cams.firstOrNull { it.id == stored }?.id
+                ?: cams.firstOrNull()?.id.orEmpty()
+            LocalPreview.selectedCameraId.value = initialCamera
+            if (initialCamera != stored) {
+                settings.setObserverCameraId(initialCamera)
+            }
+
             ObserverSessionManager.onSessionStarted(info)
             updateNotification("Ожидание клиента")
             Log.i(TAG, "Session started: $ip:$port")
@@ -163,6 +231,7 @@ class ObserverForegroundService : Service() {
                     ObserverSessionManager.onClientConnected(event.remote)
                     updateNotification("Клиент подключён: ${event.remote}")
                     sendBattery(srv)
+                    sendCameraList(srv)
                 }
                 ServerEvent.ClientDisconnected -> {
                     Log.i(TAG, "Client disconnected")
@@ -172,6 +241,7 @@ class ObserverForegroundService : Service() {
                     mediaSession = null
                     volumeAnalyzer.reset()
                     runCatching { torchController.setTorch(false) }
+                    syncPreview()
                 }
                 is ServerEvent.MessageReceived -> {
                     Log.d(TAG, "WS message: ${event.type}")
@@ -186,6 +256,7 @@ class ObserverForegroundService : Service() {
                 MsgType.OFFER -> {
                     val sdp = env.payload["sdp"] ?: return@collect
                     mediaSession?.close()
+                    stopPreviewCapturer()
                     lateinit var session: ObserverMediaSession
                     session = ObserverMediaSession(
                         context = applicationContext,
@@ -194,10 +265,19 @@ class ObserverForegroundService : Service() {
                             if (mediaSession === session) scope.launch { srv.send(type, payload) }
                         },
                         onAudioLevel = { level -> handleAudioLevel(srv, level) },
-                        onLog = { Log.d(TAG, it) }
+                        onLog = { Log.d(TAG, it) },
+                        motionDetectionEnabled = { motionDetection },
+                        onMotion = { handleMotion(srv) },
+                        previewSinkProvider = { LocalPreview.sink },
+                        preferredCameraId = { selectedCameraId }
                     )
                     mediaSession = session
+                    session.applyVideoQuality(videoQuality)
                     session.startWithOffer(sdp)
+                    scope.launch {
+                        sendCameraList(srv)
+                        sendCameraState(srv, selectedCameraId)
+                    }
                 }
                 MsgType.ICE -> {
                     val session = mediaSession ?: return@collect
@@ -211,6 +291,30 @@ class ObserverForegroundService : Service() {
                 MsgType.MEDIA_STOP -> {
                     mediaSession?.close()
                     mediaSession = null
+                    syncPreview()
+                }
+                MsgType.SET_VIDEO_QUALITY -> {
+                    val quality = VideoQuality.fromKey(env.payload["quality"]) ?: return@collect
+                    videoQuality = quality
+                    mediaSession?.applyVideoQuality(quality)
+                    scope.launch {
+                        (application as RadioNannyApp).settings.setVideoQuality(quality)
+                    }
+                }
+                MsgType.SET_CAMERA -> {
+                    val id = env.payload["id"].orEmpty()
+                    if (cameras.none { it.id == id }) {
+                        scope.launch {
+                            srv.send(
+                                MsgType.CAMERA_STATE,
+                                mapOf("ok" to "false", "error" to "Камера не найдена")
+                            )
+                        }
+                    } else {
+                        scope.launch {
+                            (application as RadioNannyApp).settings.setObserverCameraId(id)
+                        }
+                    }
                 }
                 MsgType.TORCH -> {
                     val on = env.payload["on"].toBoolean()
@@ -243,9 +347,107 @@ class ObserverForegroundService : Service() {
         val percent = (level * 100).toInt().coerceIn(0, 100)
         scope.launch {
             srv.send(MsgType.LEVEL, mapOf("level" to percent.toString()))
-            if (shouldAlert) {
+            if (shouldAlert && alertsEnabled) {
                 Log.i(TAG, "Volume alert: $level")
-                srv.send(MsgType.ALERT, mapOf("level" to percent.toString()))
+                srv.send(
+                    MsgType.ALERT,
+                    mapOf("kind" to AlertKind.VOLUME, "level" to percent.toString())
+                )
+                recordEventClip("volume")
+            }
+        }
+    }
+
+    private fun handleMotion(srv: SignalingServer) {
+        if (!alertsEnabled) return
+        Log.i(TAG, "Motion alert")
+        scope.launch {
+            if (srv.connected.value) {
+                srv.send(MsgType.ALERT, mapOf("kind" to AlertKind.MOTION))
+            }
+            recordEventClip("motion")
+        }
+    }
+
+    private suspend fun sendCameraList(srv: SignalingServer) {
+        if (!srv.connected.value) return
+        if (cameras.isEmpty()) {
+            cameras = CameraCatalog.list(this)
+            LocalPreview.cameras.value = cameras
+        }
+        srv.send(
+            MsgType.CAMERAS,
+            CameraCatalog.encodePayload(cameras, selectedCameraId)
+        )
+    }
+
+    private suspend fun sendCameraState(srv: SignalingServer, id: String) {
+        if (!srv.connected.value) return
+        srv.send(MsgType.CAMERA_STATE, mapOf("ok" to "true", "id" to id))
+    }
+
+    private fun applyCameraSelection(id: String) {
+        mediaSession?.switchCamera(id)
+        previewCapturer?.switchCamera(id)
+    }
+
+    /** Локальный предпросмотр камеры на телефоне-наблюдателе. */
+    private fun syncPreview() {
+        val want = LocalPreview.visible.value
+        if (want && mediaSession == null) {
+            startPreviewCapturer()
+        } else {
+            stopPreviewCapturer()
+        }
+    }
+
+    private fun startPreviewCapturer() {
+        if (previewCapturer != null || mediaSession != null) return
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
+        runCatching {
+            val egl = EglBase.create()
+            val helper = SurfaceTextureHelper.create("ObserverPreview", egl.eglBaseContext)
+            val capturer = ObserverCameraCapturer(
+                context = applicationContext,
+                eglContext = egl.eglBaseContext,
+                onLog = { Log.d(TAG, "Preview: $it") },
+                previewSinkProvider = { LocalPreview.sink },
+                initialCameraId = selectedCameraId
+            )
+            capturer.initialize(helper, applicationContext, null)
+            capturer.startCapture(640, 480, 15)
+            previewEgl = egl
+            previewHelper = helper
+            previewCapturer = capturer
+        }.onFailure {
+            Log.e(TAG, "Preview start failed", it)
+            stopPreviewCapturer()
+        }
+    }
+
+    private fun stopPreviewCapturer() {
+        previewCapturer?.let {
+            runCatching { it.stopCapture() }
+            runCatching { it.dispose() }
+        }
+        previewCapturer = null
+        runCatching { previewHelper?.dispose() }
+        previewHelper = null
+        runCatching { previewEgl?.release() }
+        previewEgl = null
+    }
+
+    /** Короткий клип по событию. После записи сохраняется в галерею «RadioNanny». */
+    private fun recordEventClip(reason: String) {
+        if (!eventRecording) return
+        val session = mediaSession ?: return
+        val file = File(cacheDir, "event_${reason}_${System.currentTimeMillis()}.mp4")
+        session.recordEventClip(file, CLIP_DURATION_MS) { saved ->
+            scope.launch(Dispatchers.IO) {
+                val ok = saved && file.length() > 0 &&
+                    ClipStorage.saveToGallery(applicationContext, file, "Радио няня — $reason")
+                Log.i(TAG, "Event clip ($reason) saved=$ok")
+                runCatching { file.delete() }
             }
         }
     }
@@ -277,6 +479,7 @@ class ObserverForegroundService : Service() {
         started = false
         runCatching { mediaSession?.close() }
         mediaSession = null
+        stopPreviewCapturer()
         runCatching { server?.stop() }
         server = null
         runCatching { torchController.setTorch(false) }
@@ -329,5 +532,6 @@ class ObserverForegroundService : Service() {
         const val ACTION_STOP = "Code_SyS.videomonitor.action.STOP_OBSERVER"
         const val NOTIFICATION_ID = 1001
         const val CHANNEL_ID = "observer_session"
+        private const val CLIP_DURATION_MS = 10_000L
     }
 }

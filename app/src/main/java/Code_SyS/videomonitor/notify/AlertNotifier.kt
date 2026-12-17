@@ -23,15 +23,33 @@ class AlertNotifier(private val context: Context) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Тревоги по громкости",
+            "Тревоги",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
-            description = "Уведомления при превышении порога громкости на телефоне-наблюдателе"
+            description = "Уведомления о громком звуке и движении на телефоне-наблюдателе"
         }
         nm.createNotificationChannel(channel)
     }
 
     fun notifyVolumeAlert(levelPercent: Int, sound: Boolean, vibrate: Boolean) {
+        notifyAlert(
+            title = "Радио няня: громкий звук",
+            text = "Уровень звука у наблюдателя: $levelPercent%",
+            sound = sound,
+            vibrate = vibrate
+        )
+    }
+
+    fun notifyMotionAlert(sound: Boolean, vibrate: Boolean) {
+        notifyAlert(
+            title = "Радио няня: движение",
+            text = "В кадре камеры обнаружено движение",
+            sound = sound,
+            vibrate = vibrate
+        )
+    }
+
+    private fun notifyAlert(title: String, text: String, sound: Boolean, vibrate: Boolean) {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
         val launchIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -44,8 +62,8 @@ class AlertNotifier(private val context: Context) {
         )
         val builder = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_radio)
-            .setContentTitle("Радио няня: громкий звук")
-            .setContentText("Уровень звука у наблюдателя: $levelPercent%")
+            .setContentTitle(title)
+            .setContentText(text)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setAutoCancel(true)
