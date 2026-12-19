@@ -1,6 +1,7 @@
 package Code_SyS.videomonitor.media
 
 import android.content.Context
+import android.util.Log
 import Code_SyS.videomonitor.protocol.MsgType
 import kotlinx.coroutines.CoroutineScope
 import org.webrtc.AudioSource
@@ -29,6 +30,7 @@ class ClientMediaSession(
     private val onVideoTrack: (VideoTrack?) -> Unit = {},
     private val onIceState: (PeerConnection.IceConnectionState?) -> Unit = {},
     private val onError: (String) -> Unit = {},
+    private val onVideoSize: (Int, Int) -> Unit = { _, _ -> },
     private val onLog: (String) -> Unit = {}
 ) {
     private val resources = WebRtcCore.createResources(context)
@@ -37,6 +39,20 @@ class ClientMediaSession(
     private var localAudioTrack: AudioTrack? = null
     private var remoteVideoTrack: VideoTrack? = null
     private var renderer: VideoSink? = null
+
+    // Однократно сообщает размер кадра (с учётом поворота) для адаптивного контейнера видео.
+    private var sizeReported = false
+    private val sizeReporter = VideoSink { frame ->
+        if (!sizeReported) {
+            sizeReported = true
+            val w = frame.buffer.width
+            val h = frame.buffer.height
+            val rotated = frame.rotation == 90 || frame.rotation == 270
+            val dw = if (rotated) h else w
+            val dh = if (rotated) w else h
+            if (dw > 0 && dh > 0) onVideoSize(dw, dh)
+        }
+    }
 
     private val pendingRemoteIce = mutableListOf<IceCandidate>()
     @Volatile
@@ -148,11 +164,22 @@ class ClientMediaSession(
         }
     }
 
+    private var rotationLogged = false
+
     private fun attachRemoteVideo(track: VideoTrack) {
         if (remoteVideoTrack === track) return
         renderer?.let { runCatching { remoteVideoTrack?.removeSink(it) } }
+        runCatching { remoteVideoTrack?.removeSink(sizeReporter) }
         remoteVideoTrack = track
+        sizeReported = false
         renderer?.let { runCatching { track.addSink(it) } }
+        runCatching { track.addSink(sizeReporter) }
+        if (!rotationLogged) {
+            rotationLogged = true
+            Log.d("VIDEO_ROT", "Client: videoTrack added, " +
+                "track.id=${track.id()}, " +
+                "renderer=${renderer != null}")
+        }
         onVideoTrack(track)
     }
 

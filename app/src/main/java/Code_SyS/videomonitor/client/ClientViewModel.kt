@@ -24,6 +24,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import org.webrtc.EglBase
 import org.webrtc.PeerConnection
 import org.webrtc.SurfaceViewRenderer
 
@@ -62,6 +63,9 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     private val manager = ClientConnectionManager(viewModelScope)
     private val notifier = AlertNotifier(app)
     private val mediaScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Общий EglBase для рендерера клиента (живёт до onCleared). */
+    val eglBase: EglBase by lazy { EglBase.create() }
 
     val state: StateFlow<ClientState> = manager.state
 
@@ -106,6 +110,10 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _cameraError = MutableStateFlow<String?>(null)
     val cameraError: StateFlow<String?> = _cameraError.asStateFlow()
+
+    /** Реальные пропорции входящего видео (ширина/высота). null — ещё неизвестно. */
+    private val _videoAspect = MutableStateFlow<Float?>(null)
+    val videoAspect: StateFlow<Float?> = _videoAspect.asStateFlow()
 
     val alertsEnabled: StateFlow<Boolean> = settings.alertsEnabled.stateIn(
         viewModelScope, SharingStarted.Eagerly, true
@@ -277,6 +285,11 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
             onError = { message ->
                 if (mediaSession === session) _mediaError.value = message
             },
+            onVideoSize = { width, height ->
+                if (mediaSession === session && width > 0 && height > 0) {
+                    _videoAspect.value = width.toFloat() / height.toFloat()
+                }
+            },
             onLog = { Log.d(TAG, it) }
         )
         mediaSession = session
@@ -362,6 +375,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         stopMedia()
         manager.disconnect()
         mediaScope.cancel()
+        runCatching { eglBase.release() }
         super.onCleared()
     }
 

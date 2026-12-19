@@ -5,6 +5,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
+import android.view.SurfaceHolder
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -13,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -61,9 +64,9 @@ import Code_SyS.videomonitor.ui.SettingsScreen
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.delay
-import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoFrame
 
 private fun hasPermission(context: Context, permission: String): Boolean =
     ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
@@ -415,11 +418,12 @@ fun ClientScreen(
                                             .background(Color.Black)
                                     )
                                 } else {
+                                    val videoAspect by viewModel.videoAspect.collectAsStateWithLifecycle()
                                     VideoPreview(
                                         viewModel = viewModel,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(220.dp),
+                                            .aspectRatio(videoAspect ?: (4f / 3f)),
                                         onClick = { fullscreen = true }
                                     )
                                 }
@@ -573,16 +577,17 @@ private fun VideoPreview(
     modifier: Modifier,
     onClick: () -> Unit
 ) {
-    val eglBase = remember { EglBase.create() }
+    val eglBase = viewModel.eglBase
     var renderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
 
     AndroidView(
         factory = { ctx ->
-            SurfaceViewRenderer(ctx).apply {
+            LoggingSurfaceViewRenderer(ctx).apply {
                 init(eglBase.eglBaseContext, null)
                 setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FIT)
                 setEnableHardwareScaler(true)
                 setMirror(false)
+                Log.d("VIDEO_ROT", "Client renderer init: scalingType=SCALE_ASPECT_FIT, mirror=false")
                 renderer = this
                 viewModel.onRendererReady(this)
             }
@@ -599,7 +604,31 @@ private fun VideoPreview(
                 runCatching { it.release() }
             }
             renderer = null
-            runCatching { eglBase.release() }
         }
+    }
+}
+
+/**
+ * SurfaceViewRenderer с диагностикой VIDEO_ROT:
+ * логирует размер поверхности после surfaceChanged и rotation первого кадра.
+ */
+private class LoggingSurfaceViewRenderer(context: Context) : SurfaceViewRenderer(context) {
+    private var firstFrameLogged = false
+
+    override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
+        Log.d("VIDEO_ROT", "Client surfaceChanged: ${width}x${height}")
+        super.surfaceChanged(holder, format, width, height)
+    }
+
+    override fun onFrame(frame: VideoFrame) {
+        if (!firstFrameLogged) {
+            firstFrameLogged = true
+            Log.d(
+                "VIDEO_ROT",
+                "Client first frame: rotation=${frame.rotation}, " +
+                    "size=${frame.buffer.width}x${frame.buffer.height}"
+            )
+        }
+        super.onFrame(frame)
     }
 }

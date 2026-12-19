@@ -12,6 +12,7 @@ import android.media.MediaRecorder
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
+import android.util.Log
 import android.util.Size
 import android.view.Surface
 import android.view.WindowManager
@@ -19,16 +20,16 @@ import org.webrtc.CapturerObserver
 import org.webrtc.EglBase
 import org.webrtc.EglRenderer
 import org.webrtc.GlRectDrawer
-import org.webrtc.JavaI420Buffer
 import org.webrtc.SurfaceTextureHelper
 import org.webrtc.VideoCapturer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
 import java.io.File
-import java.nio.ByteBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+
+private const val TAG_VIDEO_ROT = "VIDEO_ROT"
 
 /**
  * Камера наблюдателя на Camera2. В отличие от Camera2Capturer из WebRTC,
@@ -79,6 +80,9 @@ class ObserverCameraCapturer(
     var activeCameraId: String? = null
         private set
 
+    /** Угол поворота кадра для WebRTC (0/90/180/270). */
+    fun getRotationForWebRTC(): Int = frameRotation()
+
     // Запись клипа: отдельный EglRenderer рисует кадры в поверхность MediaRecorder.
     private var mediaRecorder: MediaRecorder? = null
     @Volatile
@@ -97,14 +101,20 @@ class ObserverCameraCapturer(
     @Volatile
     private var disposed = false
 
+    private var frameRotationLogged = false
+
     private val videoSink = VideoSink { frame ->
-        // WebRTC не передаёт поворот кадра клиенту, поэтому для трансляции
-        // поворачиваем кадр физически. Клиент и локальный предпросмотр
-        // тогда показывают видео в одинаковой ориентации.
-        val streamFrame = rotateFrameForStream(frame)
-        runCatching { observer?.onFrameCaptured(streamFrame ?: frame) }
-        if (streamFrame != null) {
-            runCatching { streamFrame.release() }
+        // Повернутый кадр отдаётся через metadata rotation (setOrientationOrientation),
+        // физический поворот пикселей не нужен — клиентский SurfaceViewRenderer
+        // сам повернёт кадр.
+        runCatching { observer?.onFrameCaptured(frame) }
+        if (!frameRotationLogged) {
+            frameRotationLogged = true
+            Log.d(TAG_VIDEO_ROT, "Frame rotation=${frame.rotation}, " +
+                "buffer=${frame.buffer.width}x${frame.buffer.height}, " +
+                "captureSize=${captureWidth}x${captureHeight}, " +
+                "sensorOrientation=$sensorOrientation, " +
+                "frontFacing=$frontFacing")
         }
         runCatching { previewSinkProvider()?.onFrame(frame) }
         runCatching { clipRenderer?.onFrame(frame) }
@@ -186,6 +196,9 @@ class ObserverCameraCapturer(
             frontFacing = chars.get(CameraCharacteristics.LENS_FACING) ==
                 CameraCharacteristics.LENS_FACING_FRONT
 
+            Log.d(TAG_VIDEO_ROT, "Camera $id: sensorOrientation=$sensorOrientation, " +
+                "frontFacing=$frontFacing, displayRotation=${frameRotation()}")
+
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?: error("Нет данных о размерах кадра")
             val sizes = map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
@@ -193,6 +206,9 @@ class ObserverCameraCapturer(
             captureWidth = chosen.width
             captureHeight = chosen.height
             motionDetector.reset()
+            Log.d(TAG_VIDEO_ROT, "Capture size: ${chosen.width}x${chosen.height} " +
+                "(requested ${requestedWidth}x${requestedHeight}), " +
+                "rotation=${frameRotation()}")
             val textureHelper = helper ?: error("SurfaceTextureHelper не инициализирован")
             textureHelper.setTextureSize(chosen.width, chosen.height)
             textureHelper.setFrameRotation(frameRotation())
@@ -208,7 +224,10 @@ class ObserverCameraCapturer(
         if (sizes.isEmpty()) return Size(requestedWidth, requestedHeight)
         val target = requestedWidth.toLong() * requestedHeight
         val limited = sizes.filter { it.width <= 1280 && it.height <= 1280 }.ifEmpty { sizes }
-        return limited.minByOrNull { abs(it.width.toLong() * it.height - target) }
+        // Телефоны выставляются вертикально: предпочитаем портретные размеры (высота >= ширина),
+        // иначе берём ближайший по площади.
+        val portrait = limited.filter { it.height >= it.width }.ifEmpty { limited }
+        return portrait.minByOrNull { abs(it.width.toLong() * it.height - target) }
             ?: Size(requestedWidth, requestedHeight)
     }
 
@@ -469,65 +488,6 @@ class ObserverCameraCapturer(
         runCatching { recorder.reset() }
         runCatching { recorder.release() }
         callback?.invoke(ok)
-    }
-
-    /** Возвращает кадр без метаданных поворота, чтобы клиент видел его вертикально. */
-    private fun rotateFrameForStream(frame: VideoFrame): VideoFrame? {
-        val rotation = ((frame.rotation % 360) + 360) % 360
-        if (rotation == 0 || rotation % 90 != 0) return null
-        val source = frame.buffer
-        val i420 = runCatching { source.toI420() }.getOrNull() ?: return null
-        val srcW = i420.width
-        val srcH = i420.height
-        val quarter = rotation == 90 || rotation == 270
-        val outW = if (quarter) srcH else srcW
-        val outH = if (quarter) srcW else srcH
-        val out = JavaI420Buffer.allocate(outW, outH)
-        try {
-            rotatePlane(i420.dataY, i420.strideY, srcW, srcH, out.dataY, out.strideY, rotation)
-            rotatePlane(i420.dataU, i420.strideU, srcW / 2, srcH / 2, out.dataU, out.strideU, rotation)
-            rotatePlane(i420.dataV, i420.strideV, srcW / 2, srcH / 2, out.dataV, out.strideV, rotation)
-        } catch (t: Throwable) {
-            runCatching { out.release() }
-            if (i420 !== source) runCatching { i420.release() }
-            return null
-        }
-        if (i420 !== source) runCatching { i420.release() }
-        return VideoFrame(out, 0, frame.timestampNs)
-    }
-
-    private fun rotatePlane(
-        src: ByteBuffer,
-        srcStride: Int,
-        srcW: Int,
-        srcH: Int,
-        dst: ByteBuffer,
-        dstStride: Int,
-        rotation: Int
-    ) {
-        for (y in 0 until srcH) {
-            val row = y * srcStride
-            for (x in 0 until srcW) {
-                val value = src.get(row + x)
-                val dx: Int
-                val dy: Int
-                when (rotation) {
-                    90 -> {
-                        dx = srcH - 1 - y
-                        dy = x
-                    }
-                    180 -> {
-                        dx = srcW - 1 - x
-                        dy = srcH - 1 - y
-                    }
-                    else -> {
-                        dx = y
-                        dy = srcW - 1 - x
-                    }
-                }
-                dst.put(dy * dstStride + dx, value)
-            }
-        }
     }
 
     override fun changeCaptureFormat(width: Int, height: Int, fps: Int) {

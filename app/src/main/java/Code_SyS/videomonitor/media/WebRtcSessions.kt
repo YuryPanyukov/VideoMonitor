@@ -170,10 +170,12 @@ class ObserverMediaSession(
                 previewSinkProvider = previewSinkProvider,
                 initialCameraId = preferredCameraId()
             )
+            // isScreencast=false: камера отдаёт кадры с metadata rotation,
+            // которую должен применить энкодер (для screencast=false).
             val source = resources.factory.createVideoSource(false)
             val helper = SurfaceTextureHelper.create("ObserverCamera", resources.eglBase.eglBaseContext)
             capturer.initialize(helper, context, source.capturerObserver)
-            capturer.startCapture(640, 480, 15)
+            capturer.startCapture(720, 1280, 15)
             cameraCapturer = capturer
             videoSource = source
             surfaceHelper = helper

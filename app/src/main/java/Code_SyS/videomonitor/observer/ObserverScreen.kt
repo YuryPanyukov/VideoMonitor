@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -56,7 +57,6 @@ import Code_SyS.videomonitor.protocol.QrCodec
 import Code_SyS.videomonitor.ui.PermissionNotice
 import Code_SyS.videomonitor.ui.QrBitmap
 import Code_SyS.videomonitor.ui.SettingsScreen
-import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import kotlin.math.roundToInt
@@ -290,9 +290,10 @@ fun ObserverScreen(
                         if (previewEnabled) {
                             Spacer(Modifier.height(8.dp))
                             ObserverPreviewView(
+                                viewModel = viewModel,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .height(220.dp)
+                                    .aspectRatio(4f / 3f)
                             )
                             if (cameras.size > 1) {
                                 Spacer(Modifier.height(8.dp))
@@ -441,8 +442,8 @@ fun ObserverScreen(
 }
 
 @Composable
-private fun ObserverPreviewView(modifier: Modifier) {
-    val eglBase = remember { EglBase.create() }
+private fun ObserverPreviewView(viewModel: ObserverViewModel, modifier: Modifier) {
+    val eglBase = viewModel.eglBase
     var renderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
 
     AndroidView(
@@ -466,7 +467,6 @@ private fun ObserverPreviewView(modifier: Modifier) {
             if (LocalPreview.sink === renderer) LocalPreview.sink = null
             renderer?.let { runCatching { it.release() } }
             renderer = null
-            runCatching { eglBase.release() }
         }
     }
 }
