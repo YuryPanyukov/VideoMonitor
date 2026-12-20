@@ -1,15 +1,19 @@
 package Code_SyS.videomonitor.observer
 
 import android.Manifest
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.view.WindowManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -44,9 +48,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -78,6 +84,7 @@ fun ObserverScreen(
     val alertsEnabled by viewModel.alertsEnabled.collectAsStateWithLifecycle()
     val cameras by LocalPreview.cameras.collectAsStateWithLifecycle()
     val selectedCameraId by LocalPreview.selectedCameraId.collectAsStateWithLifecycle()
+    val previewTorchOn by LocalPreview.torchOn.collectAsStateWithLifecycle()
     var previewEnabled by remember { mutableStateOf(false) }
     val previewVisible by LocalPreview.visible.collectAsStateWithLifecycle()
     var previewAspect by remember { mutableStateOf(4f / 3f) }
@@ -89,6 +96,19 @@ fun ObserverScreen(
 
     LaunchedEffect(previewEnabled) {
         LocalPreview.visible.value = previewEnabled
+        if (!previewEnabled) LocalPreview.torchOn.value = false
+    }
+
+    // Не даём экрану погаснуть, пока идёт локальный предпросмотр камеры.
+    val view = LocalView.current
+    DisposableEffect(previewEnabled) {
+        val window = (view.context as? Activity)?.window
+        if (previewEnabled) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
     }
     LaunchedEffect(previewVisible) {
         previewEnabled = previewVisible
@@ -301,12 +321,25 @@ fun ObserverScreen(
                         }
                         if (previewEnabled) {
                             Spacer(Modifier.height(8.dp))
-                            ObserverPreviewView(
+                            Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .aspectRatio(previewAspect),
-                                onAspectChanged = { previewAspect = it }
-                            )
+                                    .aspectRatio(previewAspect)
+                                    .background(Color.Black)
+                            ) {
+                                ObserverPreviewView(
+                                    modifier = Modifier.fillMaxSize(),
+                                    onAspectChanged = { previewAspect = it }
+                                )
+                                CameraGridOverlay(modifier = Modifier.fillMaxSize())
+                            }
+                            Spacer(Modifier.height(8.dp))
+                            OutlinedButton(
+                                onClick = { LocalPreview.torchOn.value = !previewTorchOn },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(if (previewTorchOn) "Выключить фонарик" else "Включить фонарик")
+                            }
                             if (cameras.size > 1) {
                                 Spacer(Modifier.height(8.dp))
                                 Row(
@@ -450,6 +483,24 @@ fun ObserverScreen(
                 TextButton(onClick = { showVendorDialog = false }) { Text("Закрыть") }
             }
         )
+    }
+}
+
+/** Сетка 3×3 поверх предпросмотра — помогает выставить камеру. */
+@Composable
+private fun CameraGridOverlay(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val lineColor = Color.White.copy(alpha = 0.5f)
+        val stroke = 1.dp.toPx()
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val thirdW = w / 3f
+        val thirdH = h / 3f
+        drawLine(lineColor, Offset(thirdW, 0f), Offset(thirdW, h), stroke)
+        drawLine(lineColor, Offset(2f * thirdW, 0f), Offset(2f * thirdW, h), stroke)
+        drawLine(lineColor, Offset(0f, thirdH), Offset(w, thirdH), stroke)
+        drawLine(lineColor, Offset(0f, 2f * thirdH), Offset(w, 2f * thirdH), stroke)
     }
 }
 

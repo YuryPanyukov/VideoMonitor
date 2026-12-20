@@ -23,6 +23,7 @@ import Code_SyS.videomonitor.media.ClipStorage
 import Code_SyS.videomonitor.media.ObserverCameraCapturer
 import Code_SyS.videomonitor.media.ObserverMediaSession
 import Code_SyS.videomonitor.network.NetworkUtils
+import Code_SyS.videomonitor.network.NsdRegistrar
 import Code_SyS.videomonitor.network.ServerEvent
 import Code_SyS.videomonitor.network.SignalingServer
 import Code_SyS.videomonitor.protocol.AlertKind
@@ -46,6 +47,7 @@ class ObserverForegroundService : Service() {
     private var server: SignalingServer? = null
     private var mediaSession: ObserverMediaSession? = null
     private val torchController by lazy { TorchController(applicationContext) }
+    private val nsdRegistrar by lazy { NsdRegistrar(applicationContext) }
     private val volumeAnalyzer = VolumeAnalyzer(windowSize = 5, cooldownMs = 10_000)
     @Volatile
     private var thresholdPercent: Int = 15
@@ -104,6 +106,16 @@ class ObserverForegroundService : Service() {
         }
         scope.launch {
             LocalPreview.visible.collect { syncPreview() }
+        }
+        scope.launch {
+            LocalPreview.torchOn.collect { on ->
+                val capturer = previewCapturer
+                if (capturer != null) {
+                    capturer.setTorch(on)
+                } else if (LocalPreview.visible.value) {
+                    runCatching { torchController.setTorch(on) }
+                }
+            }
         }
     }
 
@@ -172,6 +184,7 @@ class ObserverForegroundService : Service() {
             }
 
             ObserverSessionManager.onSessionStarted(info)
+            nsdRegistrar.register(port, token)
             updateNotification("Ожидание клиента")
             Log.i(TAG, "Session started: $ip:$port")
 
@@ -426,7 +439,9 @@ class ObserverForegroundService : Service() {
     }
 
     private fun stopPreviewCapturer() {
+        LocalPreview.torchOn.value = false
         previewCapturer?.let {
+            runCatching { it.setTorch(false) }
             runCatching { it.stopCapture() }
             runCatching { it.dispose() }
         }
@@ -480,6 +495,7 @@ class ObserverForegroundService : Service() {
         stopPreviewCapturer()
         runCatching { server?.stop() }
         server = null
+        runCatching { nsdRegistrar.unregister() }
         runCatching { torchController.setTorch(false) }
         ObserverSessionManager.onSessionStopped()
         scope.cancel()

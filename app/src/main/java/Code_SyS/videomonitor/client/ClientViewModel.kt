@@ -296,9 +296,12 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         _mediaActive.value = true
         renderer?.let { session.attachRenderer(it) }
         session.start()
+        // Держим процесс живым в фоне, чтобы звук, видео и тревоги работали при выключенном экране.
+        ClientForegroundService.start(getApplication())
     }
 
     private fun closeMediaSession() {
+        ClientForegroundService.stop(getApplication())
         val session = mediaSession ?: return
         mediaSession = null
         _mediaActive.value = false

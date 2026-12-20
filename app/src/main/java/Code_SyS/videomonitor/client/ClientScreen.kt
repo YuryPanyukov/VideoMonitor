@@ -5,6 +5,8 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.view.SurfaceHolder
 import androidx.activity.compose.BackHandler
@@ -58,6 +60,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import Code_SyS.videomonitor.network.NsdDiscovery
 import Code_SyS.videomonitor.protocol.QrCodec
 import Code_SyS.videomonitor.ui.PermissionNotice
 import Code_SyS.videomonitor.ui.SettingsScreen
@@ -99,6 +102,43 @@ fun ClientScreen(
     var message by remember { mutableStateOf<String?>(null) }
     var fullscreen by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
+    var searching by remember { mutableStateOf(false) }
+    val discovery = remember { NsdDiscovery(context) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+
+    DisposableEffect(Unit) {
+        onDispose { discovery.stop() }
+    }
+
+    LaunchedEffect(searching) {
+        if (searching) {
+            delay(10_000)
+            if (searching) {
+                discovery.stop()
+                searching = false
+                message = "Камера не найдена в сети. Проверьте Wi-Fi и что наблюдение запущено."
+            }
+        }
+    }
+
+    fun startDiscovery() {
+        message = null
+        searching = true
+        discovery.start(
+            onFound = { info ->
+                mainHandler.post {
+                    searching = false
+                    viewModel.connect(info)
+                }
+            },
+            onError = { error ->
+                mainHandler.post {
+                    searching = false
+                    message = error
+                }
+            }
+        )
+    }
 
     BackHandler(enabled = fullscreen) { fullscreen = false }
 
@@ -290,6 +330,18 @@ fun ClientScreen(
                         Button(onClick = { startScan() }, modifier = Modifier.fillMaxWidth()) {
                             Text("Сканировать QR-код")
                         }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    if (searching) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            CircularProgressIndicator()
+                            Text("  Поиск камеры в сети…")
+                        }
+                    } else {
+                        OutlinedButton(
+                            onClick = { startDiscovery() },
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text("Найти камеру в Wi-Fi") }
                     }
                     Spacer(Modifier.height(8.dp))
                 }

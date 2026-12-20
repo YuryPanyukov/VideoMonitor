@@ -15,6 +15,9 @@ object LocalPreview {
     val cameras = MutableStateFlow<List<CameraOption>>(emptyList())
     val selectedCameraId = MutableStateFlow("")
 
+    /** Фонарик во время локального предпросмотра (управляется с экрана наблюдателя). */
+    val torchOn = MutableStateFlow(false)
+
     @Volatile
     var sink: VideoSink? = null
 
