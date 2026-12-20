@@ -16,13 +16,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
-import org.webrtc.EglBase
 
 class ObserverViewModel(app: Application) : AndroidViewModel(app) {
     private val settings = (app as RadioNannyApp).settings
-
-    /** Общий EglBase для локального превью наблюдателя (живёт до onCleared). */
-    val eglBase: EglBase by lazy { EglBase.create() }
 
     val sessionState: StateFlow<SessionState> = ObserverSessionManager.state
 
@@ -86,8 +82,4 @@ class ObserverViewModel(app: Application) : AndroidViewModel(app) {
         return pm.isIgnoringBatteryOptimizations(context.packageName)
     }
 
-    override fun onCleared() {
-        runCatching { eglBase.release() }
-        super.onCleared()
-    }
 }

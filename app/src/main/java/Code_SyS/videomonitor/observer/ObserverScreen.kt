@@ -37,6 +37,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -59,6 +60,8 @@ import Code_SyS.videomonitor.ui.QrBitmap
 import Code_SyS.videomonitor.ui.SettingsScreen
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
+import org.webrtc.VideoFrame
+import org.webrtc.VideoSink
 import kotlin.math.roundToInt
 
 private fun hasPermission(context: Context, permission: String): Boolean =
@@ -76,11 +79,20 @@ fun ObserverScreen(
     val cameras by LocalPreview.cameras.collectAsStateWithLifecycle()
     val selectedCameraId by LocalPreview.selectedCameraId.collectAsStateWithLifecycle()
     var previewEnabled by remember { mutableStateOf(false) }
+    val previewVisible by LocalPreview.visible.collectAsStateWithLifecycle()
+    var previewAspect by remember { mutableStateOf(4f / 3f) }
     var permissionError by remember { mutableStateOf<String?>(null) }
     var showVendorDialog by remember { mutableStateOf(false) }
     var showResetTokenDialog by remember { mutableStateOf(false) }
     var showSettings by remember { mutableStateOf(false) }
     var ignoringBattery by remember { mutableStateOf(viewModel.isIgnoringBatteryOptimizations(context)) }
+
+    LaunchedEffect(previewEnabled) {
+        LocalPreview.visible.value = previewEnabled
+    }
+    LaunchedEffect(previewVisible) {
+        previewEnabled = previewVisible
+    }
 
     LifecycleResumeEffect(Unit) {
         ignoringBattery = viewModel.isIgnoringBatteryOptimizations(context)
@@ -290,10 +302,10 @@ fun ObserverScreen(
                         if (previewEnabled) {
                             Spacer(Modifier.height(8.dp))
                             ObserverPreviewView(
-                                viewModel = viewModel,
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .aspectRatio(4f / 3f)
+                                    .aspectRatio(previewAspect),
+                                onAspectChanged = { previewAspect = it }
                             )
                             if (cameras.size > 1) {
                                 Spacer(Modifier.height(8.dp))
@@ -442,9 +454,15 @@ fun ObserverScreen(
 }
 
 @Composable
-private fun ObserverPreviewView(viewModel: ObserverViewModel, modifier: Modifier) {
-    val eglBase = viewModel.eglBase
+private fun ObserverPreviewView(
+    modifier: Modifier,
+    onAspectChanged: (Float) -> Unit
+) {
+    // Общий корневой EGL-контекст с захватом камеры (см. LocalPreview.sharedEglBase):
+    // без него рендерер не может нарисовать OES-текстуру кадров камеры.
+    val eglBase = LocalPreview.sharedEglBase()
     var renderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
+    var aspectLogged by remember { mutableStateOf(false) }
 
     AndroidView(
         factory = { ctx ->
@@ -454,7 +472,19 @@ private fun ObserverPreviewView(viewModel: ObserverViewModel, modifier: Modifier
                 setEnableHardwareScaler(true)
                 setMirror(false)
                 renderer = this
-                LocalPreview.sink = this
+                LocalPreview.sink = object : VideoSink {
+                    override fun onFrame(frame: VideoFrame) {
+                        if (!aspectLogged) {
+                            aspectLogged = true
+                            val w = frame.buffer.width.toFloat()
+                            val h = frame.buffer.height.toFloat()
+                            if (w > 0 && h > 0) {
+                                onAspectChanged(w / h)
+                            }
+                        }
+                        renderer?.onFrame(frame)
+                    }
+                }
             }
         },
         modifier = modifier.background(Color.Black)
@@ -464,7 +494,7 @@ private fun ObserverPreviewView(viewModel: ObserverViewModel, modifier: Modifier
         LocalPreview.visible.value = true
         onDispose {
             LocalPreview.visible.value = false
-            if (LocalPreview.sink === renderer) LocalPreview.sink = null
+            LocalPreview.sink = null
             renderer?.let { runCatching { it.release() } }
             renderer = null
         }

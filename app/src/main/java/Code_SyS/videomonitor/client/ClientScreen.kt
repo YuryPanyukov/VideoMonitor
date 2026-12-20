@@ -423,7 +423,7 @@ fun ClientScreen(
                                         viewModel = viewModel,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .aspectRatio(videoAspect ?: (4f / 3f)),
+                                            .aspectRatio(videoAspect ?: (16f / 9f)),
                                         onClick = { fullscreen = true }
                                     )
                                 }
@@ -562,9 +562,12 @@ fun ClientScreen(
     }
 
     if (fullscreen && mediaActive) {
+        val videoAspectFull by viewModel.videoAspect.collectAsStateWithLifecycle()
         VideoPreview(
             viewModel = viewModel,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .aspectRatio(videoAspectFull ?: (16f / 9f)),
             onClick = { fullscreen = false }
         )
     }

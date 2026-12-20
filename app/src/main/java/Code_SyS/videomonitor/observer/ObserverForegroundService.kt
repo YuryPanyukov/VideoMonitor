@@ -37,7 +37,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import org.webrtc.EglBase
 import org.webrtc.SurfaceTextureHelper
 import java.io.File
 
@@ -62,7 +61,6 @@ class ObserverForegroundService : Service() {
     private var selectedCameraId: String = ""
     private var cameras: List<CameraOption> = emptyList()
     private var previewCapturer: ObserverCameraCapturer? = null
-    private var previewEgl: EglBase? = null
     private var previewHelper: SurfaceTextureHelper? = null
     @Volatile
     private var started = false
@@ -269,6 +267,7 @@ class ObserverForegroundService : Service() {
                         motionDetectionEnabled = { motionDetection },
                         onMotion = { handleMotion(srv) },
                         previewSinkProvider = { LocalPreview.sink },
+                        previewEglContext = LocalPreview.sharedEglBase().eglBaseContext,
                         preferredCameraId = { selectedCameraId }
                     )
                     mediaSession = session
@@ -405,7 +404,9 @@ class ObserverForegroundService : Service() {
         if (previewCapturer != null || mediaSession != null) return
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         runCatching {
-            val egl = EglBase.create()
+            // Тот же корневой EGL-контекст, что и у рендерера предпросмотра:
+            // иначе SurfaceViewRenderer не видит OES-текстуру кадров камеры.
+            val egl = LocalPreview.sharedEglBase()
             val helper = SurfaceTextureHelper.create("ObserverPreview", egl.eglBaseContext)
             val capturer = ObserverCameraCapturer(
                 context = applicationContext,
@@ -416,7 +417,6 @@ class ObserverForegroundService : Service() {
             )
             capturer.initialize(helper, applicationContext, null)
             capturer.startCapture(640, 480, 15)
-            previewEgl = egl
             previewHelper = helper
             previewCapturer = capturer
         }.onFailure {
@@ -433,8 +433,6 @@ class ObserverForegroundService : Service() {
         previewCapturer = null
         runCatching { previewHelper?.dispose() }
         previewHelper = null
-        runCatching { previewEgl?.release() }
-        previewEgl = null
     }
 
     /** Короткий клип по событию. После записи сохраняется в галерею «RadioNanny». */

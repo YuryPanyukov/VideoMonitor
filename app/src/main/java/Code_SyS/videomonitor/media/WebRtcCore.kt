@@ -38,10 +38,18 @@ object WebRtcCore {
         }
     }
 
-    fun createResources(context: Context): WebRtcResources {
+    /**
+     * @param sharedEglContext если задан, EGL-контекст ресурсов создаётся в группе
+     * sharing с этим контекстом (нужно, чтобы рендерер предпросмотра мог рисовать
+     * OES-кадры камеры).
+     */
+    fun createResources(
+        context: Context,
+        sharedEglContext: EglBase.Context? = null
+    ): WebRtcResources {
         ensureInitialized(context)
         val app = context.applicationContext
-        val eglBase = EglBase.create()
+        val eglBase = EglBase.create(sharedEglContext, EglBase.CONFIG_PLAIN)
         val adm = JavaAudioDeviceModule.builder(app)
             .setUseHardwareAcousticEchoCanceler(
                 JavaAudioDeviceModule.isBuiltInAcousticEchoCancelerSupported()

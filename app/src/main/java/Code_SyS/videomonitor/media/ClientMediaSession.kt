@@ -40,18 +40,14 @@ class ClientMediaSession(
     private var remoteVideoTrack: VideoTrack? = null
     private var renderer: VideoSink? = null
 
-    // Однократно сообщает размер кадра (с учётом поворота) для адаптивного контейнера видео.
-    private var sizeReported = false
+    // Сообщает размер кадра (с учётом поворота) для адаптивного контейнера видео.
     private val sizeReporter = VideoSink { frame ->
-        if (!sizeReported) {
-            sizeReported = true
-            val w = frame.buffer.width
-            val h = frame.buffer.height
-            val rotated = frame.rotation == 90 || frame.rotation == 270
-            val dw = if (rotated) h else w
-            val dh = if (rotated) w else h
-            if (dw > 0 && dh > 0) onVideoSize(dw, dh)
-        }
+        val w = frame.buffer.width
+        val h = frame.buffer.height
+        val rotated = frame.rotation == 90 || frame.rotation == 270
+        val dw = if (rotated) h else w
+        val dh = if (rotated) w else h
+        if (dw > 0 && dh > 0) onVideoSize(dw, dh)
     }
 
     private val pendingRemoteIce = mutableListOf<IceCandidate>()
@@ -171,7 +167,6 @@ class ClientMediaSession(
         renderer?.let { runCatching { remoteVideoTrack?.removeSink(it) } }
         runCatching { remoteVideoTrack?.removeSink(sizeReporter) }
         remoteVideoTrack = track
-        sizeReported = false
         renderer?.let { runCatching { track.addSink(it) } }
         runCatching { track.addSink(sizeReporter) }
         if (!rotationLogged) {

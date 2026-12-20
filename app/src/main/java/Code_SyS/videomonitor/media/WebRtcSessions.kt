@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
+import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
@@ -54,9 +55,10 @@ class ObserverMediaSession(
     private val motionDetectionEnabled: () -> Boolean = { false },
     private val onMotion: () -> Unit = {},
     private val previewSinkProvider: () -> VideoSink? = { null },
+    private val previewEglContext: EglBase.Context? = null,
     private val preferredCameraId: () -> String? = { null }
 ) {
-    private val resources = WebRtcCore.createResources(context)
+    private val resources = WebRtcCore.createResources(context, previewEglContext)
     private var pc: PeerConnection? = null
     private var audioSource: AudioSource? = null
     private var audioTrack: AudioTrack? = null
@@ -175,7 +177,7 @@ class ObserverMediaSession(
             val source = resources.factory.createVideoSource(false)
             val helper = SurfaceTextureHelper.create("ObserverCamera", resources.eglBase.eglBaseContext)
             capturer.initialize(helper, context, source.capturerObserver)
-            capturer.startCapture(720, 1280, 15)
+            capturer.startCapture(1280, 720, 15)
             cameraCapturer = capturer
             videoSource = source
             surfaceHelper = helper

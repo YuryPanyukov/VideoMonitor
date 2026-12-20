@@ -15,7 +15,6 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Surface
-import android.view.WindowManager
 import org.webrtc.CapturerObserver
 import org.webrtc.EglBase
 import org.webrtc.EglRenderer
@@ -224,28 +223,18 @@ class ObserverCameraCapturer(
         if (sizes.isEmpty()) return Size(requestedWidth, requestedHeight)
         val target = requestedWidth.toLong() * requestedHeight
         val limited = sizes.filter { it.width <= 1280 && it.height <= 1280 }.ifEmpty { sizes }
-        // Телефоны выставляются вертикально: предпочитаем портретные размеры (высота >= ширина),
-        // иначе берём ближайший по площади.
-        val portrait = limited.filter { it.height >= it.width }.ifEmpty { limited }
-        return portrait.minByOrNull { abs(it.width.toLong() * it.height - target) }
-            ?: Size(requestedWidth, requestedHeight)
+            // Ландшафтный вывод: предпочитаем ширину >= высоты, иначе ближайший по площади.
+            val landscape = limited.filter { it.width >= it.height }.ifEmpty { limited }
+            return landscape.minByOrNull { abs(it.width.toLong() * it.height - target) }
+                ?: Size(requestedWidth, requestedHeight)
     }
 
     private fun frameRotation(): Int {
-        val displayRotation = runCatching {
-            appContext.getSystemService(WindowManager::class.java)?.defaultDisplay?.rotation
-        }.getOrNull() ?: Surface.ROTATION_0
-        val deviceOrientation = when (displayRotation) {
-            Surface.ROTATION_90 -> 90
-            Surface.ROTATION_180 -> 180
-            Surface.ROTATION_270 -> 270
-            else -> 0
-        }
-        return if (frontFacing) {
-            (sensorOrientation + deviceOrientation) % 360
-        } else {
-            (sensorOrientation - deviceOrientation + 360) % 360
-        }
+        // В Foreground Service нет надёжного окна/дисплея: defaultDisplay rotation
+        // застрявает на ROTATION_0 и не обновляется при повороте устройства.
+        // Ландшафтный размер кадра запрашивается отдельно (pickSize / startCapture),
+        // поэтому дополнительный поворот кадров не нужен — отдаём их как есть (0).
+        return 0
     }
 
     private val sessionCallback = object : CameraCaptureSession.StateCallback() {
