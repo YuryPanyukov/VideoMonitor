@@ -7,6 +7,7 @@ import kotlinx.coroutines.CoroutineScope
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
 import org.webrtc.DataChannel
+import org.webrtc.EglBase
 import org.webrtc.IceCandidate
 import org.webrtc.MediaConstraints
 import org.webrtc.MediaStream
@@ -31,9 +32,10 @@ class ClientMediaSession(
     private val onIceState: (PeerConnection.IceConnectionState?) -> Unit = {},
     private val onError: (String) -> Unit = {},
     private val onVideoSize: (Int, Int) -> Unit = { _, _ -> },
-    private val onLog: (String) -> Unit = {}
+    private val onLog: (String) -> Unit = {},
+    eglContext: EglBase.Context? = null
 ) {
-    private val resources = WebRtcCore.createResources(context)
+    private val resources = WebRtcCore.createResources(context, eglContext)
     private var pc: PeerConnection? = null
     private var audioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
@@ -50,8 +52,8 @@ class ClientMediaSession(
         if (dw > 0 && dh > 0) onVideoSize(dw, dh)
     }
 
-    private val pendingRemoteIce = mutableListOf<IceCandidate>()
-    @Volatile
+    private val iceLock = Any()
+    private val pendingRemoteIce = ArrayDeque<IceCandidate>()
     private var remoteDescriptionSet = false
     @Volatile
     private var localDescriptionSet = false
@@ -122,10 +124,7 @@ class ClientMediaSession(
         val answer = SessionDescription(SessionDescription.Type.ANSWER, answerSdp)
         peer.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
-                remoteDescriptionSet = true
-                val queued = pendingRemoteIce.toList()
-                pendingRemoteIce.clear()
-                queued.forEach { runCatching { peer.addIceCandidate(it) } }
+                flushPendingIce(peer)
             }
 
             override fun onSetFailure(error: String?) {
@@ -134,14 +133,26 @@ class ClientMediaSession(
         }, answer)
     }
 
+    private fun flushPendingIce(peer: PeerConnection) {
+        val queued = synchronized(iceLock) {
+            remoteDescriptionSet = true
+            pendingRemoteIce.toList().also { pendingRemoteIce.clear() }
+        }
+        queued.forEach { runCatching { peer.addIceCandidate(it) } }
+    }
+
     fun handleIce(sdpMid: String, sdpMLineIndex: Int, candidate: String) {
         val ice = IceCandidate(sdpMid.ifBlank { null }, sdpMLineIndex, candidate)
         val peer = pc
-        if (remoteDescriptionSet && peer != null) {
-            runCatching { peer.addIceCandidate(ice) }
-        } else {
-            pendingRemoteIce.add(ice)
+        val addedDirectly = synchronized(iceLock) {
+            if (remoteDescriptionSet && peer != null) {
+                true
+            } else {
+                pendingRemoteIce.add(ice)
+                false
+            }
         }
+        if (addedDirectly) runCatching { peer?.addIceCandidate(ice) }
     }
 
     fun setTalkEnabled(enabled: Boolean) {

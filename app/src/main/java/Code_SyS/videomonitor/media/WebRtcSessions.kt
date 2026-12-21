@@ -71,8 +71,8 @@ class ObserverMediaSession(
         context.applicationContext.getSystemService(AudioManager::class.java)
     }
 
-    private val pendingRemoteIce = mutableListOf<IceCandidate>()
-    @Volatile
+    private val iceLock = Any()
+    private val pendingRemoteIce = ArrayDeque<IceCandidate>()
     private var remoteDescriptionSet = false
     private var statsJob: Job? = null
     @Volatile
@@ -112,7 +112,6 @@ class ObserverMediaSession(
         val offer = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
         peer.setRemoteDescription(object : SimpleSdpObserver() {
             override fun onSetSuccess() {
-                remoteDescriptionSet = true
                 flushPendingIce(peer)
                 peer.createAnswer(object : SimpleSdpObserver() {
                     override fun onCreateSuccess(sdp: SessionDescription?) {
@@ -145,16 +144,22 @@ class ObserverMediaSession(
     fun handleIce(sdpMid: String, sdpMLineIndex: Int, candidate: String) {
         val ice = IceCandidate(sdpMid.ifBlank { null }, sdpMLineIndex, candidate)
         val peer = pc
-        if (remoteDescriptionSet && peer != null) {
-            runCatching { peer.addIceCandidate(ice) }
-        } else {
-            pendingRemoteIce.add(ice)
+        val addedDirectly = synchronized(iceLock) {
+            if (remoteDescriptionSet && peer != null) {
+                true
+            } else {
+                pendingRemoteIce.add(ice)
+                false
+            }
         }
+        if (addedDirectly) runCatching { peer?.addIceCandidate(ice) }
     }
 
     private fun flushPendingIce(peer: PeerConnection) {
-        val queued = pendingRemoteIce.toList()
-        pendingRemoteIce.clear()
+        val queued = synchronized(iceLock) {
+            remoteDescriptionSet = true
+            pendingRemoteIce.toList().also { pendingRemoteIce.clear() }
+        }
         queued.forEach { runCatching { peer.addIceCandidate(it) } }
     }
 

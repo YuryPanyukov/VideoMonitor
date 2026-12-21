@@ -14,6 +14,7 @@ import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import Code_SyS.videomonitor.MainActivity
 import Code_SyS.videomonitor.R
 import Code_SyS.videomonitor.RadioNannyApp
 import Code_SyS.videomonitor.data.VideoQuality
@@ -43,7 +44,8 @@ import java.io.File
 
 class ObserverForegroundService : Service() {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var server: SignalingServer? = null
     private var mediaSession: ObserverMediaSession? = null
     private val torchController by lazy { TorchController(applicationContext) }
@@ -79,6 +81,7 @@ class ObserverForegroundService : Service() {
             (application as RadioNannyApp).settings.videoQuality.collect {
                 videoQuality = it
                 mediaSession?.applyVideoQuality(it)
+                server?.let { srv -> scope.launch { sendVideoQualityState(srv) } }
             }
         }
         scope.launch {
@@ -243,6 +246,7 @@ class ObserverForegroundService : Service() {
                     updateNotification("Клиент подключён: ${event.remote}")
                     sendBattery(srv)
                     sendCameraList(srv)
+                    sendVideoQualityState(srv)
                 }
                 ServerEvent.ClientDisconnected -> {
                     Log.i(TAG, "Client disconnected")
@@ -311,6 +315,7 @@ class ObserverForegroundService : Service() {
                     mediaSession?.applyVideoQuality(quality)
                     scope.launch {
                         (application as RadioNannyApp).settings.setVideoQuality(quality)
+                        sendVideoQualityState(srv)
                     }
                 }
                 MsgType.SET_CAMERA -> {
@@ -332,12 +337,16 @@ class ObserverForegroundService : Service() {
                     val on = env.payload["on"].toBoolean()
                     // Пока идёт видео, камера занята захватом — фонарик переключаем в её сеансе.
                     val viaCamera = mediaSession?.setTorch(on) == true
-                    val result = if (viaCamera) {
+                    val preview = previewCapturer
+                    val viaPreview = !viaCamera && preview != null && preview.setTorch(on)
+                    if (viaPreview) LocalPreview.torchOn.value = on
+                    val result = if (viaCamera || viaPreview) {
                         Result.success(Unit)
                     } else {
                         torchController.setTorch(on)
                     }
-                    Log.i(TAG, "Torch on=$on viaCamera=$viaCamera ok=${result.isSuccess} err=${result.exceptionOrNull()?.message}")
+                    Log.i(TAG, "Torch on=$on viaCamera=$viaCamera viaPreview=$viaPreview " +
+                        "ok=${result.isSuccess} err=${result.exceptionOrNull()?.message}")
                     srv.send(
                         MsgType.TORCH_STATE,
                         mapOf(
@@ -396,6 +405,11 @@ class ObserverForegroundService : Service() {
     private suspend fun sendCameraState(srv: SignalingServer, id: String) {
         if (!srv.connected.value) return
         srv.send(MsgType.CAMERA_STATE, mapOf("ok" to "true", "id" to id))
+    }
+
+    private suspend fun sendVideoQualityState(srv: SignalingServer) {
+        if (!srv.connected.value) return
+        srv.send(MsgType.VIDEO_QUALITY_STATE, mapOf("quality" to videoQuality.key))
     }
 
     private fun applyCameraSelection(id: String) {
@@ -490,15 +504,29 @@ class ObserverForegroundService : Service() {
 
     override fun onDestroy() {
         started = false
-        runCatching { mediaSession?.close() }
-        mediaSession = null
-        stopPreviewCapturer()
-        runCatching { server?.stop() }
-        server = null
-        runCatching { nsdRegistrar.unregister() }
-        runCatching { torchController.setTorch(false) }
         ObserverSessionManager.onSessionStopped()
+        val session = mediaSession
+        mediaSession = null
+        val preview = previewCapturer
+        previewCapturer = null
+        val helper = previewHelper
+        previewHelper = null
+        val srv = server
+        server = null
+        LocalPreview.torchOn.value = false
         scope.cancel()
+        // Остановка камеры/MediaRecorder может ждать до 2 с — уводим её с главного потока.
+        cleanupScope.launch {
+            runCatching { session?.close() }
+            runCatching { preview?.setTorch(false) }
+            runCatching { preview?.stopCapture() }
+            runCatching { preview?.dispose() }
+            runCatching { helper?.dispose() }
+            runCatching { srv?.stop() }
+            runCatching { nsdRegistrar.unregister() }
+            runCatching { torchController.setTorch(false) }
+            cleanupScope.cancel()
+        }
         super.onDestroy()
     }
 
@@ -524,12 +552,21 @@ class ObserverForegroundService : Service() {
             Intent(this, ObserverForegroundService::class.java).apply { action = ACTION_STOP },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
+        val openIntent = PendingIntent.getActivity(
+            this,
+            1,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_radio)
             .setContentTitle("Радио няня — активна")
             .setContentText(state)
             .setOngoing(true)
             .setSilent(true)
+            .setContentIntent(openIntent)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .addAction(0, "Остановить", stopIntent)
             .build()

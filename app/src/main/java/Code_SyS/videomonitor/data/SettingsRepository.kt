@@ -127,7 +127,7 @@ class SettingsRepository(private val context: Context) {
                 p[Keys.OBSERVER_TOKEN] = UUID.randomUUID().toString()
             }
         }
-        return prefs[Keys.OBSERVER_TOKEN] ?: UUID.randomUUID().toString()
+        return requireNotNull(prefs[Keys.OBSERVER_TOKEN]) { "Токен наблюдателя не сохранён" }
     }
 
     /** Явный сброс токена наблюдателя (только по кнопке на камере). */

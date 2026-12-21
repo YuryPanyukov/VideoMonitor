@@ -1,5 +1,6 @@
 package Code_SyS.videomonitor.network
 
+import Code_SyS.videomonitor.protocol.CloseReasons
 import Code_SyS.videomonitor.protocol.MsgType
 import Code_SyS.videomonitor.protocol.Protocol
 import io.ktor.server.application.install
@@ -24,6 +25,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration.Companion.seconds
 
@@ -46,6 +49,7 @@ class SignalingServer(
     private var server: EmbeddedServer<*, *>? = null
     @Volatile
     private var activeSession: DefaultWebSocketServerSession? = null
+    private val sessionLock = Mutex()
 
     var port: Int = 0
         private set
@@ -64,7 +68,7 @@ class SignalingServer(
             install(WebSockets) {
                 pingPeriodMillis = 20.seconds.inWholeMilliseconds
                 timeoutMillis = 30.seconds.inWholeMilliseconds
-                maxFrameSize = Long.MAX_VALUE
+                maxFrameSize = MAX_FRAME_SIZE
                 masking = false
             }
             routing {
@@ -72,25 +76,40 @@ class SignalingServer(
                     call.respondText("ok")
                 }
                 webSocket("/ws") {
-                    val queryToken = call.request.queryParameters["token"]
-                    if (queryToken != expectedToken) {
-                        close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "bad token"))
-                        return@webSocket
-                    }
-                    if (activeSession != null) {
-                        close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "busy"))
-                        return@webSocket
-                    }
-                    activeSession = this
                     val remote = call.request.origin.remoteHost
                     var connectedEmitted = false
+                    var rejected = false
                     try {
+                        // Сначала handshake, чтобы клиент получил причину отказа
+                        // (bad token / версия / busy), а не обрыв до отправки HELLO.
                         val first = withTimeoutOrNull(5_000) { incoming.receive() }
                         val hello = (first as? Frame.Text)?.let { Protocol.decode(it.readText()) }
-                        if (hello == null || hello.type != MsgType.HELLO ||
-                            hello.payload["token"] != expectedToken
-                        ) {
-                            close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, "handshake failed"))
+                        if (hello == null || hello.type != MsgType.HELLO) {
+                            rejected = true
+                            reject(CloseReasons.HANDSHAKE_FAILED)
+                            return@webSocket
+                        }
+                        if (hello.payload["token"] != expectedToken) {
+                            rejected = true
+                            reject(CloseReasons.BAD_TOKEN)
+                            return@webSocket
+                        }
+                        if (hello.payload["version"] != Protocol.VERSION.toString()) {
+                            rejected = true
+                            reject(CloseReasons.INCOMPATIBLE_VERSION)
+                            return@webSocket
+                        }
+                        val acquired = sessionLock.withLock {
+                            if (activeSession != null) {
+                                false
+                            } else {
+                                activeSession = this@webSocket
+                                true
+                            }
+                        }
+                        if (!acquired) {
+                            rejected = true
+                            reject(CloseReasons.BUSY)
                             return@webSocket
                         }
                         send(
@@ -131,15 +150,19 @@ class SignalingServer(
                     } catch (_: Throwable) {
                         // обрыв соединения — обработаем в finally
                     } finally {
-                        if (activeSession === this) {
-                            activeSession = null
-                            _connected.value = false
-                            if (connectedEmitted) {
-                                _events.emit(ServerEvent.ClientDisconnected)
+                        var disconnected = false
+                        sessionLock.withLock {
+                            if (activeSession === this@webSocket) {
+                                activeSession = null
+                                _connected.value = false
+                                disconnected = connectedEmitted
                             }
                         }
-                        runCatching {
-                            close(CloseReason(CloseReason.Codes.NORMAL, "bye"))
+                        if (disconnected) _events.emit(ServerEvent.ClientDisconnected)
+                        if (!rejected) {
+                            runCatching {
+                                close(CloseReason(CloseReason.Codes.NORMAL, "bye"))
+                            }
                         }
                     }
                 }
@@ -149,6 +172,20 @@ class SignalingServer(
         server = embedded
         port = embedded.engine.resolvedConnectors().first().port
         return port
+    }
+
+    /** Отправляет причину отказа текстом (надёжнее, чем reason в Close-фрейме), затем закрывает. */
+    private suspend fun DefaultWebSocketServerSession.reject(reason: String) {
+        runCatching {
+            send(
+                Frame.Text(
+                    Protocol.encode(MsgType.ERROR, mapOf("code" to reason, "message" to reason))
+                )
+            )
+        }
+        runCatching {
+            close(CloseReason(CloseReason.Codes.VIOLATED_POLICY, reason))
+        }
     }
 
     /** Отправить сообщение подключённому клиенту. false — если клиента нет. */
@@ -165,5 +202,9 @@ class SignalingServer(
         _connected.value = false
         runCatching { server?.stop(500, 1000) }
         server = null
+    }
+
+    private companion object {
+        const val MAX_FRAME_SIZE = 256L * 1024L
     }
 }

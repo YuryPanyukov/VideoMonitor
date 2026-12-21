@@ -1,5 +1,6 @@
 package Code_SyS.videomonitor.network
 
+import Code_SyS.videomonitor.protocol.CloseReasons
 import Code_SyS.videomonitor.protocol.ConnectionInfo
 import Code_SyS.videomonitor.protocol.Envelope
 import Code_SyS.videomonitor.protocol.MsgType
@@ -20,6 +21,13 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 class SignalingException(message: String, cause: Throwable? = null) : Exception(message, cause)
+
+/** Сервер осознанно отклонил подключение; повторять попытки бессмысленно. */
+class SignalingRejectedException(
+    val reason: String,
+    message: String,
+    cause: Throwable? = null
+) : Exception(message, cause)
 
 /** Установленная сессия с наблюдателем. */
 class ClientSession internal constructor(
@@ -71,19 +79,32 @@ class SignalingClient {
             )
             val ack = try {
                 withTimeout(5_000) { awaitHelloAck(ws) }
+            } catch (t: SignalingRejectedException) {
+                throw t
             } catch (t: Throwable) {
                 throw SignalingException("Сервер не подтвердил подключение", t)
             }
+            val serverVersion = ack.payload["version"] ?: "?"
+            if (serverVersion != Protocol.VERSION.toString()) {
+                throw SignalingRejectedException(
+                    CloseReasons.INCOMPATIBLE_VERSION,
+                    "Версии приложений несовместимы (наблюдатель: $serverVersion, клиент: ${Protocol.VERSION})"
+                )
+            }
             val session = ClientSession(
                 ws = ws,
-                serverVersion = ack.payload["version"] ?: "?",
+                serverVersion = serverVersion,
                 deviceName = ack.payload["device_name"] ?: "Android"
             )
             current = session
             return session
         } catch (t: Throwable) {
             runCatching { ws.close(CloseReason(CloseReason.Codes.NORMAL, "handshake failed")) }
-            throw if (t is SignalingException) t else SignalingException(t.message ?: "Ошибка подключения", t)
+            throw when (t) {
+                is SignalingRejectedException -> t
+                is SignalingException -> t
+                else -> SignalingException(t.message ?: "Ошибка подключения", t)
+            }
         }
     }
 
@@ -93,13 +114,17 @@ class SignalingClient {
                 ?: throw SignalingException("Соединение закрыто сервером")
             if (frame is Frame.Close) {
                 val reason = frame.readReason()?.message ?: "соединение закрыто"
-                throw SignalingException("Отклонено сервером: $reason")
+                throw SignalingRejectedException(reason, "Отклонено сервером: $reason")
             }
             if (frame !is Frame.Text) continue
             val env = Protocol.decode(frame.readText()) ?: continue
             when (env.type) {
                 MsgType.HELLO_ACK -> return env
-                MsgType.ERROR -> throw SignalingException(env.payload["message"] ?: "Ошибка сервера")
+                MsgType.ERROR -> {
+                    val code = env.payload["code"] ?: env.payload["reason"] ?: "server_error"
+                    val message = env.payload["message"] ?: "Ошибка сервера"
+                    throw SignalingRejectedException(code, message)
+                }
                 else -> Unit
             }
         }

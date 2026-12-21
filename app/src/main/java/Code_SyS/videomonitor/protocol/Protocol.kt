@@ -32,6 +32,7 @@ object MsgType {
 
     const val MEDIA_STOP = "media_stop"
     const val SET_VIDEO_QUALITY = "set_video_quality"
+    const val VIDEO_QUALITY_STATE = "video_quality_state"
 
     const val CAMERAS = "cameras"
     const val SET_CAMERA = "set_camera"
@@ -41,6 +42,14 @@ object MsgType {
 object AlertKind {
     const val VOLUME = "volume"
     const val MOTION = "motion"
+}
+
+/** Причины закрытия WebSocket, которые клиент трактует как постоянные (без повтора). */
+object CloseReasons {
+    const val BUSY = "busy"
+    const val BAD_TOKEN = "bad token"
+    const val HANDSHAKE_FAILED = "handshake failed"
+    const val INCOMPATIBLE_VERSION = "incompatible version"
 }
 
 object Protocol {

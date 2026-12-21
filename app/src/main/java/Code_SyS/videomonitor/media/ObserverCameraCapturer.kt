@@ -8,12 +8,14 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.display.DisplayManager
 import android.media.MediaRecorder
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import android.util.Size
+import android.view.Display
 import android.view.Surface
 import org.webrtc.CapturerObserver
 import org.webrtc.EglBase
@@ -69,6 +71,8 @@ class ObserverCameraCapturer(
     private var frontFacing = false
     private var requestedWidth = 640
     private var requestedHeight = 480
+    private var requestedFps = 15
+    private var targetFpsRange: android.util.Range<Int>? = null
     private var captureWidth = 640
     private var captureHeight = 480
 
@@ -101,6 +105,12 @@ class ObserverCameraCapturer(
     private var disposed = false
 
     private var frameRotationLogged = false
+
+    private val displayManager: DisplayManager? by lazy {
+        appContext.getSystemService(DisplayManager::class.java)
+    }
+    private var displayListener: DisplayManager.DisplayListener? = null
+    private var lastFrameRotation = 0
 
     private val videoSink = VideoSink { frame ->
         // Повернутый кадр отдаётся через metadata rotation (setOrientationOrientation),
@@ -140,11 +150,13 @@ class ObserverCameraCapturer(
         if (disposed) return
         requestedWidth = width
         requestedHeight = height
+        requestedFps = fps.coerceAtLeast(1)
         if (cameraHandler != null) return
         val thread = HandlerThread("ObserverCamera").apply { start() }
         cameraThread = thread
         val handler = Handler(thread.looper)
         cameraHandler = handler
+        registerDisplayListener()
         handler.post { openCameraInternal() }
     }
 
@@ -194,9 +206,13 @@ class ObserverCameraCapturer(
             sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
             frontFacing = chars.get(CameraCharacteristics.LENS_FACING) ==
                 CameraCharacteristics.LENS_FACING_FRONT
+            targetFpsRange = pickFpsRange(chars, requestedFps)
+            lastFrameRotation = frameRotation()
 
             Log.d(TAG_VIDEO_ROT, "Camera $id: sensorOrientation=$sensorOrientation, " +
-                "frontFacing=$frontFacing, displayRotation=${frameRotation()}")
+                "frontFacing=$frontFacing, displayRotation=${displayRotationDegrees()}, " +
+                "frameRotation=$lastFrameRotation, requestedFps=$requestedFps, " +
+                "fpsRange=${targetFpsRange ?: "default"}")
 
             val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?: error("Нет данных о размерах кадра")
@@ -207,10 +223,10 @@ class ObserverCameraCapturer(
             motionDetector.reset()
             Log.d(TAG_VIDEO_ROT, "Capture size: ${chosen.width}x${chosen.height} " +
                 "(requested ${requestedWidth}x${requestedHeight}), " +
-                "rotation=${frameRotation()}")
+                "rotation=$lastFrameRotation, fpsRange=${targetFpsRange ?: "default"}")
             val textureHelper = helper ?: error("SurfaceTextureHelper не инициализирован")
             textureHelper.setTextureSize(chosen.width, chosen.height)
-            textureHelper.setFrameRotation(frameRotation())
+            textureHelper.setFrameRotation(lastFrameRotation)
             previewSurface = Surface(textureHelper.surfaceTexture)
 
             cm.openCamera(id, stateCallback, cameraHandler)
@@ -223,18 +239,74 @@ class ObserverCameraCapturer(
         if (sizes.isEmpty()) return Size(requestedWidth, requestedHeight)
         val target = requestedWidth.toLong() * requestedHeight
         val limited = sizes.filter { it.width <= 1280 && it.height <= 1280 }.ifEmpty { sizes }
-            // Ландшафтный вывод: предпочитаем ширину >= высоты, иначе ближайший по площади.
-            val landscape = limited.filter { it.width >= it.height }.ifEmpty { limited }
-            return landscape.minByOrNull { abs(it.width.toLong() * it.height - target) }
-                ?: Size(requestedWidth, requestedHeight)
+        // Ландшафтный вывод: предпочитаем ширину >= высоты, иначе ближайший по площади.
+        val landscape = limited.filter { it.width >= it.height }.ifEmpty { limited }
+        return landscape.minByOrNull { abs(it.width.toLong() * it.height - target) }
+            ?: Size(requestedWidth, requestedHeight)
+    }
+
+    private fun pickFpsRange(chars: CameraCharacteristics, fps: Int): android.util.Range<Int>? {
+        val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.toList().orEmpty()
+        if (ranges.isEmpty()) return null
+        // Берём диапазон с верхней границей не выше запрошенной; при равенстве — с большей нижней.
+        val capped = ranges.filter { it.upper <= fps }
+        return capped.maxWithOrNull(
+            compareBy<android.util.Range<Int>> { it.upper }.thenBy { it.lower }
+        ) ?: ranges.minByOrNull { it.upper }
+    }
+
+    private fun displayRotationDegrees(): Int {
+        val rotation = displayManager?.getDisplay(Display.DEFAULT_DISPLAY)?.rotation
+            ?: Surface.ROTATION_0
+        return when (rotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
     }
 
     private fun frameRotation(): Int {
-        // В Foreground Service нет надёжного окна/дисплея: defaultDisplay rotation
-        // застрявает на ROTATION_0 и не обновляется при повороте устройства.
-        // Ландшафтный размер кадра запрашивается отдельно (pickSize / startCapture),
-        // поэтому дополнительный поворот кадров не нужен — отдаём их как есть (0).
-        return 0
+        val device = displayRotationDegrees()
+        return if (frontFacing) {
+            (sensorOrientation + device) % 360
+        } else {
+            (sensorOrientation - device + 360) % 360
+        }
+    }
+
+    private fun registerDisplayListener() {
+        if (displayListener != null) return
+        val dm = displayManager ?: return
+        val handler = cameraHandler ?: return
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) = Unit
+            override fun onDisplayRemoved(displayId: Int) = Unit
+            override fun onDisplayChanged(displayId: Int) {
+                if (displayId != Display.DEFAULT_DISPLAY) return
+                cameraHandler?.post { updateFrameRotation() }
+            }
+        }
+        runCatching { dm.registerDisplayListener(listener, handler) }
+            .onSuccess { displayListener = listener }
+            .onFailure { onLog("Не удалось отслеживать поворот экрана: ${it.message}") }
+    }
+
+    private fun unregisterDisplayListener() {
+        val listener = displayListener ?: return
+        displayListener = null
+        runCatching { displayManager?.unregisterDisplayListener(listener) }
+    }
+
+    private fun updateFrameRotation() {
+        if (disposed) return
+        val rotation = frameRotation()
+        if (rotation == lastFrameRotation) return
+        lastFrameRotation = rotation
+        helper?.setFrameRotation(rotation)
+        Log.d(TAG_VIDEO_ROT, "Display rotation changed: displayRotation=${displayRotationDegrees()}, " +
+            "frameRotation=$rotation")
     }
 
     private val sessionCallback = object : CameraCaptureSession.StateCallback() {
@@ -299,6 +371,7 @@ class ObserverCameraCapturer(
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
             builder.addTarget(surface)
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            targetFpsRange?.let { builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
             builder.set(
                 CaptureRequest.FLASH_MODE,
                 if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
@@ -487,6 +560,7 @@ class ObserverCameraCapturer(
         if (disposed) return
         disposed = true
         stopCapture()
+        unregisterDisplayListener()
         clipRenderer?.let { runCatching { it.release() } }
         clipRenderer = null
         cameraThread?.quitSafely()

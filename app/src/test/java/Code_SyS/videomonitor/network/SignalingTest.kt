@@ -1,9 +1,19 @@
 package Code_SyS.videomonitor.network
 
+import Code_SyS.videomonitor.protocol.CloseReasons
 import Code_SyS.videomonitor.protocol.ConnectionInfo
 import Code_SyS.videomonitor.protocol.Envelope
 import Code_SyS.videomonitor.protocol.MsgType
 import Code_SyS.videomonitor.protocol.Protocol
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.cio.CIO
+import io.ktor.client.plugins.websocket.WebSockets
+import io.ktor.client.plugins.websocket.webSocketSession
+import io.ktor.client.request.url
+import io.ktor.websocket.Frame
+import io.ktor.websocket.close
+import io.ktor.websocket.readReason
+import io.ktor.websocket.readText
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
@@ -64,15 +74,56 @@ class SignalingTest {
     }
 
     @Test
-    fun wrongToken_rejected() = runBlocking {
+    fun wrongToken_rejected_withBadTokenReason() = runBlocking {
         val client = SignalingClient()
         try {
-            client.connect(info(t = "00000000-0000-0000-0000-000000000000"))
-            fail("Ожидалось исключение при неверном токене")
-        } catch (e: Exception) {
-            // ожидаемо: сервер закрывает соединение / handshake не проходит
+            try {
+                client.connect(info(t = "00000000-0000-0000-0000-000000000000"))
+                fail("Ожидалось исключение при неверном токене")
+            } catch (e: SignalingRejectedException) {
+                assertEquals(CloseReasons.BAD_TOKEN, e.reason)
+            }
         } finally {
             client.close()
+        }
+    }
+
+    @Test
+    fun incompatibleVersion_rejected_withReason() = runBlocking {
+        val http = HttpClient(CIO) { install(WebSockets) }
+        try {
+            val ws = http.webSocketSession { url("ws://127.0.0.1:$port/ws?token=$token") }
+            try {
+                ws.send(
+                    Frame.Text(
+                        Protocol.encode(
+                            MsgType.HELLO,
+                            mapOf("token" to token, "version" to "999")
+                        )
+                    )
+                )
+                val reason = withTimeout(5000) {
+                    var reason: String? = null
+                    for (frame in ws.incoming) {
+                        if (frame is Frame.Text) {
+                            val env = Protocol.decode(frame.readText())
+                            if (env?.type == MsgType.ERROR) {
+                                reason = env.payload["code"]
+                                break
+                            }
+                        } else if (frame is Frame.Close) {
+                            reason = frame.readReason()?.message
+                            break
+                        }
+                    }
+                    reason
+                }
+                assertEquals(CloseReasons.INCOMPATIBLE_VERSION, reason)
+            } finally {
+                ws.close()
+            }
+        } finally {
+            http.close()
         }
     }
 
@@ -134,10 +185,9 @@ class SignalingTest {
             first.connect(info())
             try {
                 second.connect(info())
-                // второй сервер может успеть закрыть после handshake — ждём разрыв
-                second.close()
-            } catch (e: Exception) {
-                // ожидаемо
+                fail("Ожидалось отклонение второго клиента")
+            } catch (e: SignalingRejectedException) {
+                assertEquals(CloseReasons.BUSY, e.reason)
             }
         } finally {
             first.close()

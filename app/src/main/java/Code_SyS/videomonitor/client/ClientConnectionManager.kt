@@ -3,6 +3,8 @@ package Code_SyS.videomonitor.client
 import Code_SyS.videomonitor.network.ClientSession
 import Code_SyS.videomonitor.network.SignalingClient
 import Code_SyS.videomonitor.network.SignalingException
+import Code_SyS.videomonitor.network.SignalingRejectedException
+import Code_SyS.videomonitor.protocol.CloseReasons
 import Code_SyS.videomonitor.protocol.ConnectionInfo
 import Code_SyS.videomonitor.protocol.Envelope
 import Code_SyS.videomonitor.protocol.MsgType
@@ -148,10 +150,16 @@ class ClientConnectionManager(
             } catch (c: CancellationException) {
                 throw c
             } catch (t: Throwable) {
-                if (connected) failures = 0
-                failures++
+                val permanentMessage = (t as? SignalingRejectedException)
+                    ?.let { permanentErrorMessage(it.reason) }
                 runCatching { client.close() }
                 activeClient = null
+                if (permanentMessage != null) {
+                    _state.value = ClientState.Error(info, permanentMessage)
+                    return
+                }
+                if (connected) failures = 0
+                failures++
                 if (!policy.canRetry(failures)) {
                     _state.value = ClientState.Error(
                         info,
@@ -167,6 +175,15 @@ class ClientConnectionManager(
                 runCatching { client.close() }
             }
         }
+    }
+
+    private fun permanentErrorMessage(reason: String): String? = when (reason) {
+        CloseReasons.BUSY -> "Наблюдатель занят другим клиентом. Попробуйте позже."
+        CloseReasons.BAD_TOKEN, CloseReasons.HANDSHAKE_FAILED ->
+            "QR-код устарел или не подходит. Отсканируйте новый QR-код наблюдателя."
+        CloseReasons.INCOMPATIBLE_VERSION ->
+            "Версии приложений несовместимы. Обновите приложение на обоих устройствах."
+        else -> null
     }
 
     companion object {

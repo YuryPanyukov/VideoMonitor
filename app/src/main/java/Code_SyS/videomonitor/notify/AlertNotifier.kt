@@ -16,19 +16,32 @@ import Code_SyS.videomonitor.R
 class AlertNotifier(private val context: Context) {
 
     init {
-        createChannel()
+        createChannels()
     }
 
-    private fun createChannel() {
+    private fun createChannels() {
         val nm = context.getSystemService(NotificationManager::class.java) ?: return
-        val channel = NotificationChannel(
+        val soundChannel = NotificationChannel(
             CHANNEL_ID,
-            "Тревоги",
+            "Тревоги (со звуком)",
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
             description = "Уведомления о громком звуке и движении на телефоне-наблюдателе"
+            // Вибрация управляется приложением вручную (настройка «Вибрация»).
+            enableVibration(false)
         }
-        nm.createNotificationChannel(channel)
+        nm.createNotificationChannel(soundChannel)
+
+        val silentChannel = NotificationChannel(
+            SILENT_CHANNEL_ID,
+            "Тревоги (без звука)",
+            NotificationManager.IMPORTANCE_DEFAULT
+        ).apply {
+            description = "Тихие уведомления о громком звуке и движении (без звука)"
+            setSound(null, null)
+            enableVibration(false)
+        }
+        nm.createNotificationChannel(silentChannel)
     }
 
     fun notifyVolumeAlert(levelPercent: Int, sound: Boolean, vibrate: Boolean) {
@@ -60,15 +73,15 @@ class AlertNotifier(private val context: Context) {
             launchIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
-        val builder = NotificationCompat.Builder(context, CHANNEL_ID)
+        val channelId = if (sound) CHANNEL_ID else SILENT_CHANNEL_ID
+        val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_radio)
             .setContentTitle(title)
             .setContentText(text)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setPriority(if (sound) NotificationCompat.PRIORITY_HIGH else NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(if (sound) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_REMINDER)
             .setAutoCancel(true)
             .setContentIntent(pending)
-        if (!sound) builder.setSilent(true)
         nm.notify(ALERT_NOTIFICATION_ID, builder.build())
         if (vibrate) vibrate()
     }
@@ -89,6 +102,7 @@ class AlertNotifier(private val context: Context) {
 
     companion object {
         const val CHANNEL_ID = "volume_alerts"
+        const val SILENT_CHANNEL_ID = "volume_alerts_silent"
         const val ALERT_NOTIFICATION_ID = 2001
     }
 }

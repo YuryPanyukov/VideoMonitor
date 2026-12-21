@@ -1,5 +1,6 @@
 package Code_SyS.videomonitor.client
 
+import Code_SyS.videomonitor.network.SignalingClient
 import Code_SyS.videomonitor.network.SignalingServer
 import Code_SyS.videomonitor.protocol.ConnectionInfo
 import Code_SyS.videomonitor.protocol.MsgType
@@ -94,6 +95,39 @@ class ClientConnectionManagerTest {
             assertTrue(error.message.isNotBlank())
         } finally {
             manager.disconnect()
+        }
+    }
+
+    @Test
+    fun wrongToken_stopsWithPermanentError() = runBlocking {
+        val badInfo = ConnectionInfo("127.0.0.1", port, "00000000-0000-0000-0000-000000000000")
+        val manager = ClientConnectionManager(scope, ::fastPolicy, pingIntervalMs = 50)
+        try {
+            manager.connect(badInfo)
+            val error = withTimeout(5_000) {
+                manager.state.first { it is ClientState.Error }
+            } as ClientState.Error
+            assertTrue(error.message.contains("QR", ignoreCase = true))
+            assertEquals(badInfo, error.info)
+        } finally {
+            manager.disconnect()
+        }
+    }
+
+    @Test
+    fun busy_stopsWithPermanentError() = runBlocking {
+        val first = SignalingClient()
+        val manager = ClientConnectionManager(scope, ::fastPolicy, pingIntervalMs = 50)
+        try {
+            first.connect(info())
+            manager.connect(info())
+            val error = withTimeout(5_000) {
+                manager.state.first { it is ClientState.Error }
+            } as ClientState.Error
+            assertTrue(error.message.contains("занят", ignoreCase = true))
+        } finally {
+            manager.disconnect()
+            first.close()
         }
     }
 

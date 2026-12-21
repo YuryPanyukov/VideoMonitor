@@ -203,6 +203,11 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
                                 ?: "Не удалось переключить фонарик"
                         }
                     }
+                    MsgType.VIDEO_QUALITY_STATE -> {
+                        VideoQuality.fromKey(env.payload["quality"])?.let { quality ->
+                            viewModelScope.launch { settings.setVideoQuality(quality) }
+                        }
+                    }
                 }
             }
         }
@@ -290,7 +295,8 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
                     _videoAspect.value = width.toFloat() / height.toFloat()
                 }
             },
-            onLog = { Log.d(TAG, it) }
+            onLog = { Log.d(TAG, it) },
+            eglContext = eglBase.eglBaseContext
         )
         mediaSession = session
         _mediaActive.value = true
