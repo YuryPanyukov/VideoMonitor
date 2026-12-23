@@ -62,7 +62,7 @@ class SignalingClient {
     suspend fun connect(info: ConnectionInfo): ClientSession {
         val ws = try {
             http.webSocketSession(
-                urlString = "ws://${info.host}:${info.port}/ws?token=${info.token}"
+                urlString = "ws://${info.host}:${info.port}/ws"
             )
         } catch (t: Throwable) {
             throw SignalingException("Не удалось подключиться к ${info.host}:${info.port}", t)
@@ -78,7 +78,7 @@ class SignalingClient {
                 )
             )
             val ack = try {
-                withTimeout(5_000) { awaitHelloAck(ws) }
+                withTimeout(HELLO_ACK_TIMEOUT_MS) { awaitHelloAck(ws) }
             } catch (t: SignalingRejectedException) {
                 throw t
             } catch (t: Throwable) {
@@ -134,5 +134,10 @@ class SignalingClient {
         runCatching { current?.close() }
         current = null
         runCatching { http.close() }
+    }
+
+    private companion object {
+        // Пользователь-наблюдатель может подтверждать подключение до 60 с.
+        const val HELLO_ACK_TIMEOUT_MS = 75_000L
     }
 }

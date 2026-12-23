@@ -43,10 +43,10 @@ sealed interface ClientState {
 
 class ClientConnectionManager(
     private val scope: CoroutineScope,
-    // Автопереподключение без ограничения числа попыток: ждём до 10 с между попытками,
-    // пока пользователь не нажмёт «Отключиться».
+    // Автопереподключение с ограниченным числом попыток: ждём до 10 с между попытками,
+    // после 50 неудач останавливаемся с ошибкой.
     private val policyFactory: () -> BackoffPolicy = {
-        BackoffPolicy(initialMs = 1_000, maxMs = 10_000, maxAttempts = Int.MAX_VALUE)
+        BackoffPolicy(initialMs = 1_000, maxMs = 10_000, maxAttempts = 50)
     },
     private val pingIntervalMs: Long = PING_INTERVAL_MS
 ) {
@@ -183,6 +183,7 @@ class ClientConnectionManager(
             "QR-код устарел или не подходит. Отсканируйте новый QR-код наблюдателя."
         CloseReasons.INCOMPATIBLE_VERSION ->
             "Версии приложений несовместимы. Обновите приложение на обоих устройствах."
+        CloseReasons.REJECTED -> "Наблюдатель отклонил подключение."
         else -> null
     }
 

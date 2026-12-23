@@ -2,12 +2,15 @@ package Code_SyS.videomonitor.media
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Matrix
+import android.graphics.Rect
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.display.DisplayManager
 import android.media.MediaRecorder
 import android.os.Handler
@@ -29,8 +32,12 @@ import java.io.File
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private const val TAG_VIDEO_ROT = "VIDEO_ROT"
+
+/** Ограничение цифрового зума: выше 3× изображение на бюджетных камерах слишком мыльное. */
+private const val MAX_DIGITAL_ZOOM = 3f
 
 /**
  * Камера наблюдателя на Camera2. В отличие от Camera2Capturer из WebRTC,
@@ -52,7 +59,8 @@ class ObserverCameraCapturer(
     private val motionDetectionEnabled: () -> Boolean = { false },
     private val onMotion: () -> Unit = {},
     private val previewSinkProvider: () -> VideoSink? = { null },
-    initialCameraId: String? = null
+    initialCameraId: String? = null,
+    private val onCameraReady: (ObserverCameraCapturer) -> Unit = {}
 ) : VideoCapturer {
 
     private val appContext = context.applicationContext
@@ -75,6 +83,27 @@ class ObserverCameraCapturer(
     private var targetFpsRange: android.util.Range<Int>? = null
     private var captureWidth = 640
     private var captureHeight = 480
+
+    private var sensorArray: Rect? = null
+    @Volatile
+    private var zoomLevel = 1f
+    @Volatile
+    private var maxDigitalZoom = 1f
+    @Volatile
+    private var exposureEv = 0
+    @Volatile
+    private var exposureRangeValue: IntRange? = null
+    private var focusMode = CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+    private var defaultFocusMode = CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+    private var focusRegions: Array<MeteringRectangle>? = null
+    private var focusTrigger = CaptureRequest.CONTROL_AF_TRIGGER_IDLE
+    private var focusResetRunnable: Runnable? = null
+    private var applyControlsRunnable: Runnable? = null
+
+    val zoom: Float get() = zoomLevel
+    val maxZoom: Float get() = maxDigitalZoom
+    val exposure: Int get() = exposureEv
+    val exposureRange: IntRange? get() = exposureRangeValue
 
     @Volatile
     private var preferredCameraId: String? = initialCameraId?.takeIf { it.isNotBlank() }
@@ -112,29 +141,51 @@ class ObserverCameraCapturer(
     private var displayListener: DisplayManager.DisplayListener? = null
     private var lastFrameRotation = 0
 
-    private val videoSink = VideoSink { frame ->
-        // Повернутый кадр отдаётся через metadata rotation (setOrientationOrientation),
-        // физический поворот пикселей не нужен — клиентский SurfaceViewRenderer
-        // сам повернёт кадр.
-        runCatching { observer?.onFrameCaptured(frame) }
-        if (!frameRotationLogged) {
-            frameRotationLogged = true
-            Log.d(TAG_VIDEO_ROT, "Frame rotation=${frame.rotation}, " +
-                "buffer=${frame.buffer.width}x${frame.buffer.height}, " +
-                "captureSize=${captureWidth}x${captureHeight}, " +
-                "sensorOrientation=$sensorOrientation, " +
-                "frontFacing=$frontFacing")
-        }
-        runCatching { previewSinkProvider()?.onFrame(frame) }
-        runCatching { clipRenderer?.onFrame(frame) }
-        if (motionDetectionEnabled()) {
-            val moved = runCatching {
-                motionDetector.onFrame(frame, SystemClock.elapsedRealtime())
-            }.getOrDefault(false)
-            if (moved) {
-                runCatching { onMotion() }
+    private val videoSink = VideoSink { rawFrame ->
+        // Camera2 уже применяет sensorOrientation (и зеркалирование фронталки) к OES-текстуре.
+        // Снимаем эту трансформацию матрицей и передаём итоговый поворот в метаданных кадра,
+        // как это делает WebRTC Camera2Session: иначе поворот учитывается дважды и
+        // предпросмотр/клиент видят повёрнутую картинку.
+        val frame = runCatching { transformFrame(rawFrame) }.getOrDefault(rawFrame)
+        try {
+            runCatching { observer?.onFrameCaptured(frame) }
+            if (!frameRotationLogged) {
+                frameRotationLogged = true
+                Log.d(TAG_VIDEO_ROT, "Frame rotation=${frame.rotation}, " +
+                    "buffer=${frame.buffer.width}x${frame.buffer.height}, " +
+                    "captureSize=${captureWidth}x${captureHeight}, " +
+                    "sensorOrientation=$sensorOrientation, " +
+                    "frontFacing=$frontFacing")
             }
+            runCatching { previewSinkProvider()?.onFrame(frame) }
+            runCatching { clipRenderer?.onFrame(frame) }
+            if (motionDetectionEnabled()) {
+                val moved = runCatching {
+                    motionDetector.onFrame(frame, SystemClock.elapsedRealtime())
+                }.getOrDefault(false)
+                if (moved) {
+                    runCatching { onMotion() }
+                }
+            }
+        } finally {
+            if (frame !== rawFrame) runCatching { frame.release() }
         }
+    }
+
+    /**
+     * Приводит кадр из SurfaceTextureHelper к формату WebRTC Camera2Session:
+     * undo sensor orientation/фронтального зеркала в матрице текстуры и итоговый
+     * поворот (sensorOrientation + поправка на поворот экрана) в метаданных VideoFrame.
+     */
+    private fun transformFrame(frame: VideoFrame): VideoFrame {
+        val buffer = frame.buffer as? VideoFrame.TextureBuffer ?: return frame
+        val matrix = Matrix()
+        matrix.preTranslate(0.5f, 0.5f)
+        if (frontFacing) matrix.preScale(-1f, 1f)
+        matrix.preRotate(-sensorOrientation.toFloat())
+        matrix.preTranslate(-0.5f, -0.5f)
+        val transformed = buffer.applyTransformMatrix(matrix, buffer.width, buffer.height)
+        return VideoFrame(transformed, lastFrameRotation, frame.timestampNs)
     }
 
     override fun initialize(
@@ -208,6 +259,23 @@ class ObserverCameraCapturer(
                 CameraCharacteristics.LENS_FACING_FRONT
             targetFpsRange = pickFpsRange(chars, requestedFps)
             lastFrameRotation = frameRotation()
+            sensorArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+            maxDigitalZoom = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
+                .coerceIn(1f, MAX_DIGITAL_ZOOM)
+            exposureRangeValue = chars.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+                ?.let { it.lower..it.upper }
+            zoomLevel = zoomLevel.coerceIn(1f, maxDigitalZoom)
+            exposureEv = exposureRangeValue?.let { exposureEv.coerceIn(it.first, it.last) } ?: 0
+            focusRegions = null
+            focusTrigger = CaptureRequest.CONTROL_AF_TRIGGER_IDLE
+            focusMode = if (chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                    ?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true
+            ) {
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            } else {
+                CaptureRequest.CONTROL_AF_MODE_AUTO
+            }
+            defaultFocusMode = focusMode
 
             Log.d(TAG_VIDEO_ROT, "Camera $id: sensorOrientation=$sensorOrientation, " +
                 "frontFacing=$frontFacing, displayRotation=${displayRotationDegrees()}, " +
@@ -317,6 +385,7 @@ class ObserverCameraCapturer(
             }
             session = captureSession
             applyRepeatingRequest()
+            runCatching { onCameraReady(this@ObserverCameraCapturer) }
             if (!capturing) {
                 helper?.startListening(videoSink)
                 capturing = true
@@ -372,6 +441,16 @@ class ObserverCameraCapturer(
             builder.addTarget(surface)
             builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
             targetFpsRange?.let { builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+            currentCropRect()?.let { builder.set(CaptureRequest.SCALER_CROP_REGION, it) }
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, exposureEv)
+            builder.set(CaptureRequest.CONTROL_AF_MODE, focusMode)
+            val trigger = focusTrigger
+            focusTrigger = CaptureRequest.CONTROL_AF_TRIGGER_IDLE
+            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, trigger)
+            focusRegions?.let { regions ->
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, regions)
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, regions)
+            }
             builder.set(
                 CaptureRequest.FLASH_MODE,
                 if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
@@ -379,6 +458,90 @@ class ObserverCameraCapturer(
             captureSession.setRepeatingRequest(builder.build(), null, handler)
         }.onFailure { onLog("Не удалось применить настройки камеры: ${it.message}") }
     }
+
+    private fun currentCropRect(): Rect? {
+        val array = sensorArray ?: return null
+        val zoom = zoomLevel.coerceAtLeast(1f)
+        val cropWidth = (array.width() / zoom).roundToInt().coerceIn(1, array.width())
+        val cropHeight = (array.height() / zoom).roundToInt().coerceIn(1, array.height())
+        val left = array.left + (array.width() - cropWidth) / 2
+        val top = array.top + (array.height() - cropHeight) / 2
+        return Rect(left, top, left + cropWidth, top + cropHeight)
+    }
+
+    private fun scheduleApplyControls() {
+        val handler = cameraHandler ?: return
+        applyControlsRunnable?.let { handler.removeCallbacks(it) }
+        val runnable = Runnable { applyRepeatingRequest() }
+        applyControlsRunnable = runnable
+        handler.post(runnable)
+    }
+
+    /** Цифровой зум 1.0..[maxZoom]; изменения применяются к повторяющемуся CaptureRequest. */
+    fun setZoom(level: Float) {
+        zoomLevel = level.coerceIn(1f, maxDigitalZoom)
+        scheduleApplyControls()
+    }
+
+    /** Компенсация экспозиции в шагах EV из [exposureRange]. */
+    fun setExposureCompensation(ev: Int) {
+        exposureEv = exposureRangeValue?.let { ev.coerceIn(it.first, it.last) } ?: 0
+        scheduleApplyControls()
+    }
+
+    /** Автофокус по центру кадра. */
+    fun requestAutoFocus() = focusAt(0.5f, 0.5f)
+
+    /**
+     * Фокус по тапу. [normalizedX]/[normalizedY] — координаты 0..1 в отображаемом
+     * (уже повёрнутом) кадре, как их видит пользователь в предпросмотре.
+     */
+    fun focusAt(normalizedX: Float, normalizedY: Float) {
+        val handler = cameraHandler ?: return
+        handler.post {
+            focusAtInternal(normalizedX.coerceIn(0f, 1f), normalizedY.coerceIn(0f, 1f))
+        }
+    }
+
+    private fun focusAtInternal(normalizedX: Float, normalizedY: Float) {
+        if (disposed) return
+        val array = sensorArray ?: return
+        val crop = currentCropRect() ?: array
+        val (sensorX, sensorY) = displayToSensor(normalizedX, normalizedY)
+        val centerX = (crop.left + sensorX * crop.width()).roundToInt()
+            .coerceIn(crop.left, crop.right - 1)
+        val centerY = (crop.top + sensorY * crop.height()).roundToInt()
+            .coerceIn(crop.top, crop.bottom - 1)
+        val regionSize = (minOf(crop.width(), crop.height()) / 8)
+            .coerceAtLeast(20)
+            .coerceAtMost(minOf(crop.width(), crop.height()))
+        val left = (centerX - regionSize / 2).coerceIn(crop.left, crop.right - regionSize)
+        val top = (centerY - regionSize / 2).coerceIn(crop.top, crop.bottom - regionSize)
+        val rect = Rect(left, top, left + regionSize, top + regionSize)
+        focusRegions = arrayOf(MeteringRectangle(rect, 1000))
+        focusMode = CaptureRequest.CONTROL_AF_MODE_AUTO
+        focusTrigger = CaptureRequest.CONTROL_AF_TRIGGER_START
+
+        val handler = cameraHandler ?: return
+        focusResetRunnable?.let { handler.removeCallbacks(it) }
+        val reset = Runnable {
+            focusRegions = null
+            focusMode = defaultFocusMode
+            focusTrigger = CaptureRequest.CONTROL_AF_TRIGGER_IDLE
+            applyRepeatingRequest()
+        }
+        focusResetRunnable = reset
+        handler.postDelayed(reset, 2_000)
+        applyRepeatingRequest()
+    }
+
+    private fun displayToSensor(normalizedX: Float, normalizedY: Float): Pair<Float, Float> =
+        when (lastFrameRotation) {
+            90 -> normalizedY to (1f - normalizedX)
+            180 -> (1f - normalizedX) to (1f - normalizedY)
+            270 -> (1f - normalizedY) to normalizedX
+            else -> normalizedX to normalizedY
+        }
 
     /**
      * Включает/выключает фонарик в текущем сеансе камеры.
@@ -515,6 +678,10 @@ class ObserverCameraCapturer(
     private fun stopInternal() {
         val wasCapturing = capturing
         capturing = false
+        focusResetRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        focusResetRunnable = null
+        applyControlsRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        applyControlsRunnable = null
         stopActiveClip()
         motionDetector.reset()
         runCatching { session?.close() }
@@ -559,6 +726,10 @@ class ObserverCameraCapturer(
     override fun dispose() {
         if (disposed) return
         disposed = true
+        focusResetRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        focusResetRunnable = null
+        applyControlsRunnable?.let { cameraHandler?.removeCallbacks(it) }
+        applyControlsRunnable = null
         stopCapture()
         unregisterDisplayListener()
         clipRenderer?.let { runCatching { it.release() } }

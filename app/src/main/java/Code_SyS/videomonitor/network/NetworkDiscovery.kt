@@ -3,6 +3,8 @@ package Code_SyS.videomonitor.network
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import Code_SyS.videomonitor.protocol.ConnectionInfo
 import java.util.UUID
@@ -78,6 +80,11 @@ class NsdDiscovery(context: Context) {
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private val pending = ArrayDeque<NsdServiceInfo>()
     private var resolving = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val timeoutRunnable = Runnable {
+        Log.i(TAG, "Discovery timeout")
+        stop()
+    }
 
     @Volatile
     private var stopped = true
@@ -90,6 +97,7 @@ class NsdDiscovery(context: Context) {
             return
         }
         stopped = false
+        handler.postDelayed(timeoutRunnable, DISCOVERY_TIMEOUT_MS)
         val l = object : NsdManager.DiscoveryListener {
             override fun onDiscoveryStarted(serviceType: String) = Unit
 
@@ -158,6 +166,7 @@ class NsdDiscovery(context: Context) {
     }
 
     fun stop() {
+        handler.removeCallbacks(timeoutRunnable)
         stopped = true
         resolving = false
         synchronized(pending) { pending.clear() }
@@ -165,5 +174,10 @@ class NsdDiscovery(context: Context) {
         discoveryListener = null
         runCatching { nsdManager?.stopServiceDiscovery(l) }
             .onFailure { Log.w(TAG, "stopServiceDiscovery failed", it) }
+    }
+
+    private companion object {
+        // Поиск не должен висеть бесконечно: через 10 с останавливаемся.
+        const val DISCOVERY_TIMEOUT_MS = 10_000L
     }
 }

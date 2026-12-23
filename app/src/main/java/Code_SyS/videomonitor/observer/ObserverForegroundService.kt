@@ -47,6 +47,7 @@ class ObserverForegroundService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var server: SignalingServer? = null
+    @Volatile
     private var mediaSession: ObserverMediaSession? = null
     private val torchController by lazy { TorchController(applicationContext) }
     private val nsdRegistrar by lazy { NsdRegistrar(applicationContext) }
@@ -64,6 +65,7 @@ class ObserverForegroundService : Service() {
     @Volatile
     private var selectedCameraId: String = ""
     private var cameras: List<CameraOption> = emptyList()
+    @Volatile
     private var previewCapturer: ObserverCameraCapturer? = null
     private var previewHelper: SurfaceTextureHelper? = null
     @Volatile
@@ -120,6 +122,15 @@ class ObserverForegroundService : Service() {
                 }
             }
         }
+        scope.launch {
+            CameraControls.zoom.collect { activeCameraCapturer()?.setZoom(it) }
+        }
+        scope.launch {
+            CameraControls.exposure.collect { activeCameraCapturer()?.setExposureCompensation(it) }
+        }
+        scope.launch {
+            CameraControls.focusRequests.collect { (x, y) -> activeCameraCapturer()?.focusAt(x, y) }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -169,10 +180,26 @@ class ObserverForegroundService : Service() {
                 srv = started
                 server = started
             }
-            val activeServer = srv ?: error("Сервер не запущен")
+            val activeServer = srv
+            if (activeServer == null) {
+                Log.e(TAG, "Server not started")
+                ObserverSessionManager.onError("Сервер не запущен")
+                updateNotification("Ошибка: сервер не запущен")
+                server = null
+                stopSelf()
+                return
+            }
             settings.setObserverPort(port)
             val ip = NetworkUtils.localWifiIpv4()
-                ?: error("Нет подключения к Wi-Fi. Подключите телефон к локальной сети.")
+            if (ip == null) {
+                Log.e(TAG, "No Wi-Fi connection")
+                ObserverSessionManager.onError("Нет подключения к Wi-Fi. Подключите телефон к локальной сети.")
+                updateNotification("Ошибка: нет подключения к Wi-Fi")
+                activeServer.stop()
+                server = null
+                stopSelf()
+                return
+            }
             val info = ConnectionInfo(ip, port, token)
 
             val cams = CameraCatalog.list(this)
@@ -216,11 +243,7 @@ class ObserverForegroundService : Service() {
     ): Int {
         if (preferredPort > 0) {
             repeat(7) { attempt ->
-                val srv = SignalingServer(
-                    expectedToken = token,
-                    deviceName = deviceName,
-                    bindPort = preferredPort
-                )
+                val srv = createSignalingServer(token, deviceName, preferredPort)
                 onCreated(srv)
                 val started = runCatching { srv.start() }.isSuccess
                 if (started) return preferredPort
@@ -228,14 +251,18 @@ class ObserverForegroundService : Service() {
                 if (attempt < 6) delay(250)
             }
         }
-        val fallback = SignalingServer(
-            expectedToken = token,
-            deviceName = deviceName,
-            bindPort = 0
-        )
+        val fallback = createSignalingServer(token, deviceName, 0)
         onCreated(fallback)
         return fallback.start()
     }
+
+    private fun createSignalingServer(token: String, deviceName: String, bindPort: Int) =
+        SignalingServer(
+            expectedToken = token,
+            deviceName = deviceName,
+            bindPort = bindPort,
+            approveClient = { remote -> ObserverSessionManager.requestClientApproval(remote) }
+        )
 
     private suspend fun collectEvents(srv: SignalingServer) {
         srv.events.collect { event ->
@@ -272,12 +299,15 @@ class ObserverForegroundService : Service() {
                     val sdp = env.payload["sdp"] ?: return@collect
                     mediaSession?.close()
                     stopPreviewCapturer()
-                    lateinit var session: ObserverMediaSession
-                    session = ObserverMediaSession(
+                    var session: ObserverMediaSession? = null
+                    val newSession = ObserverMediaSession(
                         context = applicationContext,
                         scope = scope,
                         onSignal = { type, payload ->
-                            if (mediaSession === session) scope.launch { srv.send(type, payload) }
+                            val current = session
+                            if (current != null && mediaSession === current) {
+                                scope.launch { srv.send(type, payload) }
+                            }
                         },
                         onAudioLevel = { level -> handleAudioLevel(srv, level) },
                         onLog = { Log.d(TAG, it) },
@@ -285,11 +315,14 @@ class ObserverForegroundService : Service() {
                         onMotion = { handleMotion(srv) },
                         previewSinkProvider = { LocalPreview.sink },
                         previewEglContext = LocalPreview.sharedEglBase().eglBaseContext,
-                        preferredCameraId = { selectedCameraId }
+                        preferredCameraId = { selectedCameraId },
+                        onCameraReady = { capturer -> bindCameraControls(capturer) }
                     )
-                    mediaSession = session
-                    session.applyVideoQuality(videoQuality)
-                    session.startWithOffer(sdp)
+                    session = newSession
+                    mediaSession = newSession
+                    newSession.applyVideoQuality(videoQuality)
+                    newSession.startWithOffer(sdp)
+                    bindCameraControls(newSession.camera)
                     scope.launch {
                         sendCameraList(srv)
                         sendCameraState(srv, selectedCameraId)
@@ -413,8 +446,21 @@ class ObserverForegroundService : Service() {
     }
 
     private fun applyCameraSelection(id: String) {
+        // У разных модулей разные диапазоны зума/экспозиции — сбрасываем перед переключением.
+        CameraControls.resetForCameraChange()
         mediaSession?.switchCamera(id)
         previewCapturer?.switchCamera(id)
+        bindCameraControls(activeCameraCapturer())
+    }
+
+    private fun activeCameraCapturer(): ObserverCameraCapturer? =
+        mediaSession?.camera ?: previewCapturer
+
+    private fun bindCameraControls(capturer: ObserverCameraCapturer?) {
+        capturer ?: return
+        CameraControls.updateLimits(capturer.maxZoom, capturer.exposureRange)
+        capturer.setZoom(CameraControls.zoom.value)
+        capturer.setExposureCompensation(CameraControls.exposure.value)
     }
 
     /** Локальный предпросмотр камеры на телефоне-наблюдателе. */
@@ -440,7 +486,8 @@ class ObserverForegroundService : Service() {
                 eglContext = egl.eglBaseContext,
                 onLog = { Log.d(TAG, "Preview: $it") },
                 previewSinkProvider = { LocalPreview.sink },
-                initialCameraId = selectedCameraId
+                initialCameraId = selectedCameraId,
+                onCameraReady = { started -> bindCameraControls(started) }
             )
             capturer.initialize(helper, applicationContext, null)
             capturer.startCapture(640, 480, 15)
@@ -462,6 +509,7 @@ class ObserverForegroundService : Service() {
         previewCapturer = null
         runCatching { previewHelper?.dispose() }
         previewHelper = null
+        bindCameraControls(activeCameraCapturer())
     }
 
     /** Короткий клип по событию. После записи сохраняется в галерею «RadioNanny». */

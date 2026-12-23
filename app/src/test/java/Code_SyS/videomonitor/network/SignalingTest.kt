@@ -14,12 +14,15 @@ import io.ktor.websocket.Frame
 import io.ktor.websocket.close
 import io.ktor.websocket.readReason
 import io.ktor.websocket.readText
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -192,6 +195,55 @@ class SignalingTest {
         } finally {
             first.close()
             second.close()
+        }
+    }
+
+    @Test
+    fun clientWaitsForApproval_beforeConnected() = runBlocking {
+        val decision = CompletableDeferred<Boolean>()
+        val gated = SignalingServer(
+            expectedToken = token,
+            host = "127.0.0.1",
+            approveClient = { decision.await() }
+        )
+        val gatedPort = gated.start()
+        val client = SignalingClient()
+        try {
+            val connecting = async {
+                client.connect(ConnectionInfo("127.0.0.1", gatedPort, token))
+            }
+            delay(300)
+            assertFalse(gated.connected.value)
+            decision.complete(true)
+            val session = withTimeout(5_000) { connecting.await() }
+            assertTrue(gated.connected.value)
+            session.close()
+        } finally {
+            client.close()
+            gated.stop()
+        }
+    }
+
+    @Test
+    fun approvalRejected_clientGetsRejectedReason() = runBlocking {
+        val gated = SignalingServer(
+            expectedToken = token,
+            host = "127.0.0.1",
+            approveClient = { false }
+        )
+        val gatedPort = gated.start()
+        val client = SignalingClient()
+        try {
+            try {
+                client.connect(ConnectionInfo("127.0.0.1", gatedPort, token))
+                fail("Ожидалось отклонение подключения")
+            } catch (e: SignalingRejectedException) {
+                assertEquals(CloseReasons.REJECTED, e.reason)
+            }
+            assertFalse(gated.connected.value)
+        } finally {
+            client.close()
+            gated.stop()
         }
     }
 }

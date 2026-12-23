@@ -56,7 +56,8 @@ class ObserverMediaSession(
     private val onMotion: () -> Unit = {},
     private val previewSinkProvider: () -> VideoSink? = { null },
     private val previewEglContext: EglBase.Context? = null,
-    private val preferredCameraId: () -> String? = { null }
+    private val preferredCameraId: () -> String? = { null },
+    private val onCameraReady: (ObserverCameraCapturer) -> Unit = {}
 ) {
     private val resources = WebRtcCore.createResources(context, previewEglContext)
     private var pc: PeerConnection? = null
@@ -65,6 +66,7 @@ class ObserverMediaSession(
     private var videoSource: VideoSource? = null
     private var videoTrack: VideoTrack? = null
     private var videoSender: RtpSender? = null
+    @Volatile
     private var cameraCapturer: ObserverCameraCapturer? = null
     private var surfaceHelper: SurfaceTextureHelper? = null
     private val audioManager by lazy {
@@ -175,7 +177,8 @@ class ObserverMediaSession(
                 motionDetectionEnabled = motionDetectionEnabled,
                 onMotion = onMotion,
                 previewSinkProvider = previewSinkProvider,
-                initialCameraId = preferredCameraId()
+                initialCameraId = preferredCameraId(),
+                onCameraReady = onCameraReady
             )
             // isScreencast=false: камера отдаёт кадры с metadata rotation,
             // которую должен применить энкодер (для screencast=false).
@@ -191,6 +194,9 @@ class ObserverMediaSession(
             onLog("Камера недоступна: ${it.message}")
         }.getOrNull()
     }
+
+    /** Активный захват камеры этой медиа-сессии (для управления зумом/фокусом). */
+    val camera: ObserverCameraCapturer? get() = cameraCapturer
 
     /** Фонарик во время передачи видео: включается в сеансе камеры. */
     fun setTorch(on: Boolean): Boolean = cameraCapturer?.setTorch(on) == true

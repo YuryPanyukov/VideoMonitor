@@ -50,6 +50,7 @@ object CloseReasons {
     const val BAD_TOKEN = "bad token"
     const val HANDSHAKE_FAILED = "handshake failed"
     const val INCOMPATIBLE_VERSION = "incompatible version"
+    const val REJECTED = "rejected"
 }
 
 object Protocol {

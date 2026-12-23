@@ -44,7 +44,9 @@ class SignalingServer(
     private val expectedToken: String,
     private val host: String = "0.0.0.0",
     private val deviceName: String = "Android",
-    private val bindPort: Int = 0
+    private val bindPort: Int = 0,
+    // Подтверждение нового клиента пользователем (по умолчанию — разрешать).
+    private val approveClient: suspend (remote: String) -> Boolean = { true }
 ) {
     private var server: EmbeddedServer<*, *>? = null
     @Volatile
@@ -97,6 +99,24 @@ class SignalingServer(
                         if (hello.payload["version"] != Protocol.VERSION.toString()) {
                             rejected = true
                             reject(CloseReasons.INCOMPATIBLE_VERSION)
+                            return@webSocket
+                        }
+                        val busy = sessionLock.withLock { activeSession != null }
+                        if (busy) {
+                            rejected = true
+                            reject(CloseReasons.BUSY)
+                            return@webSocket
+                        }
+                        val approved = try {
+                            approveClient(remote)
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        if (!approved) {
+                            rejected = true
+                            reject(CloseReasons.REJECTED)
                             return@webSocket
                         }
                         val acquired = sessionLock.withLock {
@@ -205,6 +225,7 @@ class SignalingServer(
     }
 
     private companion object {
-        const val MAX_FRAME_SIZE = 256L * 1024L
+        // 64 КБ достаточно для SDP/ICE; защищает от OOM при гигантских кадрах.
+        const val MAX_FRAME_SIZE = 65536L
     }
 }

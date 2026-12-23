@@ -9,6 +9,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import Code_SyS.videomonitor.RadioNannyApp
 import Code_SyS.videomonitor.data.SettingsRepository
+import Code_SyS.videomonitor.data.VideoQuality
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -22,6 +23,9 @@ class ObserverViewModel(app: Application) : AndroidViewModel(app) {
 
     val sessionState: StateFlow<SessionState> = ObserverSessionManager.state
 
+    /** Адрес клиента, ожидающего подтверждения подключения. */
+    val pendingClient: StateFlow<String?> = ObserverSessionManager.pendingClient
+
     val thresholdPercent: StateFlow<Int> = settings.thresholdPercent.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
@@ -34,6 +38,12 @@ class ObserverViewModel(app: Application) : AndroidViewModel(app) {
         initialValue = true
     )
 
+    val videoQuality: StateFlow<VideoQuality> = settings.videoQuality.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = SettingsRepository.DEFAULT_VIDEO_QUALITY
+    )
+
     fun setThreshold(percent: Int) {
         viewModelScope.launch { settings.setThresholdPercent(percent) }
     }
@@ -43,7 +53,20 @@ class ObserverViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun selectCamera(id: String) {
+        CameraControls.resetForCameraChange()
         viewModelScope.launch { settings.setObserverCameraId(id) }
+    }
+
+    fun setVideoQuality(quality: VideoQuality) {
+        viewModelScope.launch { settings.setVideoQuality(quality) }
+    }
+
+    fun approvePendingClient() {
+        ObserverSessionManager.approvePendingClient()
+    }
+
+    fun rejectPendingClient() {
+        ObserverSessionManager.rejectPendingClient()
     }
 
     fun startService(context: Context) {

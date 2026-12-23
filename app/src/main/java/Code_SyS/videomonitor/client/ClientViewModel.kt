@@ -269,15 +269,17 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         if (mediaSession != null) return
         _mediaError.value = null
         _mediaStatus.value = MediaStatus.CONNECTING
-        lateinit var session: ClientMediaSession
-        session = ClientMediaSession(
+        var session: ClientMediaSession? = null
+        val newSession = ClientMediaSession(
             context = getApplication(),
             scope = mediaScope,
             onSignal = { type, payload ->
-                if (mediaSession === session) manager.send(type, payload)
+                val current = session
+                if (current != null && mediaSession === current) manager.send(type, payload)
             },
             onIceState = { state ->
-                if (mediaSession === session) {
+                val current = session
+                if (current != null && mediaSession === current) {
                     _mediaStatus.value = when (state) {
                         PeerConnection.IceConnectionState.CONNECTED,
                         PeerConnection.IceConnectionState.COMPLETED -> MediaStatus.CONNECTED
@@ -288,20 +290,23 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
                 }
             },
             onError = { message ->
-                if (mediaSession === session) _mediaError.value = message
+                val current = session
+                if (current != null && mediaSession === current) _mediaError.value = message
             },
             onVideoSize = { width, height ->
-                if (mediaSession === session && width > 0 && height > 0) {
+                val current = session
+                if (current != null && mediaSession === current && width > 0 && height > 0) {
                     _videoAspect.value = width.toFloat() / height.toFloat()
                 }
             },
             onLog = { Log.d(TAG, it) },
             eglContext = eglBase.eglBaseContext
         )
-        mediaSession = session
+        session = newSession
+        mediaSession = newSession
         _mediaActive.value = true
-        renderer?.let { session.attachRenderer(it) }
-        session.start()
+        renderer?.let { newSession.attachRenderer(it) }
+        newSession.start()
         // Держим процесс живым в фоне, чтобы звук, видео и тревоги работали при выключенном экране.
         ClientForegroundService.start(getApplication())
     }

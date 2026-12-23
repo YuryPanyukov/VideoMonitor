@@ -13,6 +13,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -51,6 +52,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextAlign
@@ -60,6 +63,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import Code_SyS.videomonitor.data.VideoQuality
 import Code_SyS.videomonitor.protocol.QrCodec
 import Code_SyS.videomonitor.ui.PermissionNotice
 import Code_SyS.videomonitor.ui.QrBitmap
@@ -68,6 +72,7 @@ import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import org.webrtc.VideoFrame
 import org.webrtc.VideoSink
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 private fun hasPermission(context: Context, permission: String): Boolean =
@@ -80,11 +85,18 @@ fun ObserverScreen(
 ) {
     val context = LocalContext.current
     val state by viewModel.sessionState.collectAsStateWithLifecycle()
+    val pendingClient by viewModel.pendingClient.collectAsStateWithLifecycle()
     val threshold by viewModel.thresholdPercent.collectAsStateWithLifecycle()
     val alertsEnabled by viewModel.alertsEnabled.collectAsStateWithLifecycle()
     val cameras by LocalPreview.cameras.collectAsStateWithLifecycle()
     val selectedCameraId by LocalPreview.selectedCameraId.collectAsStateWithLifecycle()
     val previewTorchOn by LocalPreview.torchOn.collectAsStateWithLifecycle()
+    val zoom by CameraControls.zoom.collectAsStateWithLifecycle()
+    val maxZoom by CameraControls.maxZoom.collectAsStateWithLifecycle()
+    val exposure by CameraControls.exposure.collectAsStateWithLifecycle()
+    val exposureRange by CameraControls.exposureRange.collectAsStateWithLifecycle()
+    val focusPoint by CameraControls.focusPoint.collectAsStateWithLifecycle()
+    val videoQuality by viewModel.videoQuality.collectAsStateWithLifecycle()
     var previewEnabled by remember { mutableStateOf(false) }
     val previewVisible by LocalPreview.visible.collectAsStateWithLifecycle()
     var previewAspect by remember { mutableStateOf(4f / 3f) }
@@ -110,8 +122,16 @@ fun ObserverScreen(
             window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
+    LaunchedEffect(focusPoint) {
+        if (focusPoint != null) {
+            delay(2_000)
+            CameraControls.clearFocusPoint()
+        }
+    }
+
     LaunchedEffect(previewVisible) {
         previewEnabled = previewVisible
+        if (!previewVisible) CameraControls.clearFocusPoint()
     }
 
     LifecycleResumeEffect(Unit) {
@@ -329,34 +349,93 @@ fun ObserverScreen(
                             ) {
                                 ObserverPreviewView(
                                     modifier = Modifier.fillMaxSize(),
-                                    onAspectChanged = { previewAspect = it }
+                                    onAspectChanged = { previewAspect = it },
+                                    onTap = { x, y -> CameraControls.requestFocus(x, y) }
                                 )
                                 CameraGridOverlay(modifier = Modifier.fillMaxSize())
+                                focusPoint?.let { point ->
+                                    Canvas(modifier = Modifier.fillMaxSize()) {
+                                        drawCircle(
+                                            color = Color.White.copy(alpha = 0.85f),
+                                            radius = 26.dp.toPx(),
+                                            center = Offset(
+                                                point.first * size.width,
+                                                point.second * size.height
+                                            ),
+                                            style = Stroke(width = 2.dp.toPx())
+                                        )
+                                    }
+                                }
                             }
                             Spacer(Modifier.height(8.dp))
-                            OutlinedButton(
-                                onClick = { LocalPreview.torchOn.value = !previewTorchOn },
+
+                            Text(
+                                "Зум: ${"%.1f".format(zoom)}×",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Slider(
+                                value = zoom,
+                                onValueChange = { CameraControls.setZoom(it) },
+                                valueRange = 1f..maxZoom.coerceAtLeast(1f),
+                                enabled = maxZoom > 1f,
                                 modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(if (previewTorchOn) "Выключить фонарик" else "Включить фонарик")
+                            )
+
+                            exposureRange?.let { range ->
+                                Text(
+                                    "Экспозиция: $exposure шаг EV",
+                                    style = MaterialTheme.typography.titleSmall
+                                )
+                                Slider(
+                                    value = exposure.toFloat()
+                                        .coerceIn(range.first.toFloat(), range.last.toFloat()),
+                                    onValueChange = { CameraControls.setExposure(it.roundToInt()) },
+                                    valueRange = range.first.toFloat()..range.last.toFloat(),
+                                    steps = (range.last - range.first - 1).coerceAtLeast(0),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
                             }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                OutlinedButton(
+                                    onClick = { CameraControls.requestFocus(0.5f, 0.5f) },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text("Фокус") }
+                                OutlinedButton(
+                                    onClick = { LocalPreview.torchOn.value = !previewTorchOn },
+                                    modifier = Modifier.weight(1f)
+                                ) { Text(if (previewTorchOn) "Фонарик вкл" else "Фонарик") }
+                            }
+
                             if (cameras.size > 1) {
+                                val index = cameras.indexOfFirst { it.id == selectedCameraId }
+                                val next = cameras[(index + 1).mod(cameras.size)]
                                 Spacer(Modifier.height(8.dp))
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    cameras.forEach { camera ->
-                                        if (camera.id == selectedCameraId) {
-                                            Button(onClick = { viewModel.selectCamera(camera.id) }) {
-                                                Text(camera.name)
-                                            }
-                                        } else {
-                                            OutlinedButton(
-                                                onClick = { viewModel.selectCamera(camera.id) }
-                                            ) { Text(camera.name) }
+                                OutlinedButton(
+                                    onClick = { viewModel.selectCamera(next.id) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("Сменить камеру: ${next.name}") }
+                            }
+
+                            Spacer(Modifier.height(8.dp))
+                            Text("Качество видео", style = MaterialTheme.typography.titleSmall)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                VideoQuality.entries.forEach { quality ->
+                                    if (quality == videoQuality) {
+                                        Button(onClick = { viewModel.setVideoQuality(quality) }) {
+                                            Text(quality.title)
+                                        }
+                                    } else {
+                                        OutlinedButton(onClick = { viewModel.setVideoQuality(quality) }) {
+                                            Text(quality.title)
                                         }
                                     }
                                 }
@@ -435,6 +514,22 @@ fun ObserverScreen(
         }
     }
 
+    pendingClient?.let { remote ->
+        AlertDialog(
+            onDismissRequest = { viewModel.rejectPendingClient() },
+            title = { Text("Новый клиент") },
+            text = {
+                Text("Устройство $remote хочет подключиться к наблюдению. Разрешить доступ?")
+            },
+            confirmButton = {
+                TextButton(onClick = { viewModel.approvePendingClient() }) { Text("Принять") }
+            },
+            dismissButton = {
+                TextButton(onClick = { viewModel.rejectPendingClient() }) { Text("Отклонить") }
+            }
+        )
+    }
+
     if (showResetTokenDialog) {
         AlertDialog(
             onDismissRequest = { showResetTokenDialog = false },
@@ -507,13 +602,14 @@ private fun CameraGridOverlay(modifier: Modifier = Modifier) {
 @Composable
 private fun ObserverPreviewView(
     modifier: Modifier,
-    onAspectChanged: (Float) -> Unit
+    onAspectChanged: (Float) -> Unit,
+    onTap: (Float, Float) -> Unit = { _, _ -> }
 ) {
     // Общий корневой EGL-контекст с захватом камеры (см. LocalPreview.sharedEglBase):
     // без него рендерер не может нарисовать OES-текстуру кадров камеры.
     val eglBase = LocalPreview.sharedEglBase()
     var renderer by remember { mutableStateOf<SurfaceViewRenderer?>(null) }
-    var aspectLogged by remember { mutableStateOf(false) }
+    var lastAspect by remember { mutableStateOf(0f) }
 
     AndroidView(
         factory = { ctx ->
@@ -525,12 +621,14 @@ private fun ObserverPreviewView(
                 renderer = this
                 LocalPreview.sink = object : VideoSink {
                     override fun onFrame(frame: VideoFrame) {
-                        if (!aspectLogged) {
-                            aspectLogged = true
-                            val w = frame.buffer.width.toFloat()
-                            val h = frame.buffer.height.toFloat()
-                            if (w > 0 && h > 0) {
-                                onAspectChanged(w / h)
+                        val rotation = frame.rotation
+                        val w = frame.buffer.width.toFloat()
+                        val h = frame.buffer.height.toFloat()
+                        if (w > 0f && h > 0f) {
+                            val aspect = if (rotation == 90 || rotation == 270) h / w else w / h
+                            if (aspect != lastAspect) {
+                                lastAspect = aspect
+                                renderer?.post { onAspectChanged(aspect) }
                             }
                         }
                         renderer?.onFrame(frame)
@@ -538,7 +636,18 @@ private fun ObserverPreviewView(
                 }
             }
         },
-        modifier = modifier.background(Color.Black)
+        modifier = modifier
+            .background(Color.Black)
+            .pointerInput(onTap) {
+                detectTapGestures { offset ->
+                    if (size.width > 0 && size.height > 0) {
+                        onTap(
+                            (offset.x / size.width).coerceIn(0f, 1f),
+                            (offset.y / size.height).coerceIn(0f, 1f)
+                        )
+                    }
+                }
+            }
     )
 
     DisposableEffect(Unit) {

@@ -5,6 +5,10 @@ import Code_SyS.videomonitor.observer.SessionState
 import Code_SyS.videomonitor.protocol.ConnectionInfo
 import Code_SyS.videomonitor.media.AudioLevelParser
 import Code_SyS.videomonitor.observer.BatteryInfo
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -144,6 +148,41 @@ class SessionStateTest {
         assertEquals(SessionState.Error("Нет Wi-Fi"), ObserverSessionManager.state.value)
         ObserverSessionManager.onSessionStopped()
         assertEquals(SessionState.Idle, ObserverSessionManager.state.value)
+    }
+
+    @Test
+    fun clientApproval_approvedByUser() = runBlocking {
+        ObserverSessionManager.resetForTest()
+        val result = async {
+            ObserverSessionManager.requestClientApproval("192.168.1.7", timeoutMs = 5_000)
+        }
+        withTimeout(2_000) {
+            ObserverSessionManager.pendingClient.first { it == "192.168.1.7" }
+        }
+        ObserverSessionManager.approvePendingClient()
+        assertTrue(result.await())
+        assertNull(ObserverSessionManager.pendingClient.value)
+    }
+
+    @Test
+    fun clientApproval_rejectedByUser() = runBlocking {
+        ObserverSessionManager.resetForTest()
+        val result = async {
+            ObserverSessionManager.requestClientApproval("192.168.1.8", timeoutMs = 5_000)
+        }
+        withTimeout(2_000) {
+            ObserverSessionManager.pendingClient.first { it == "192.168.1.8" }
+        }
+        ObserverSessionManager.rejectPendingClient()
+        assertFalse(result.await())
+        assertNull(ObserverSessionManager.pendingClient.value)
+    }
+
+    @Test
+    fun clientApproval_timesOutWithoutDecision() = runBlocking {
+        ObserverSessionManager.resetForTest()
+        assertFalse(ObserverSessionManager.requestClientApproval("192.168.1.9", timeoutMs = 50))
+        assertNull(ObserverSessionManager.pendingClient.value)
     }
 }
 
