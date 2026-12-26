@@ -58,6 +58,9 @@ class AppSettingsViewModel(app: Application) : AndroidViewModel(app) {
     val videoQuality: StateFlow<VideoQuality> = settings.videoQuality.stateIn(
         viewModelScope, SharingStarted.Eagerly, SettingsRepository.DEFAULT_VIDEO_QUALITY
     )
+    val audioOnly: StateFlow<Boolean> = settings.audioOnly.stateIn(
+        viewModelScope, SharingStarted.Eagerly, false
+    )
     val motionDetection: StateFlow<Boolean> = settings.motionDetection.stateIn(
         viewModelScope, SharingStarted.Eagerly, true
     )
@@ -85,6 +88,10 @@ class AppSettingsViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { settings.setVideoQuality(quality) }
     }
 
+    fun setAudioOnly(enabled: Boolean) {
+        viewModelScope.launch { settings.setAudioOnly(enabled) }
+    }
+
     fun setMotionDetection(enabled: Boolean) {
         viewModelScope.launch { settings.setMotionDetection(enabled) }
     }
@@ -101,12 +108,14 @@ class AppSettingsViewModel(app: Application) : AndroidViewModel(app) {
 /**
  * Экран настроек. Для клиента [onVideoQualityChange] дополнительно отправляет
  * выбранное качество наблюдателю; если он не задан, настройка только сохраняется.
+ * [onAudioOnlyChange] так же переключает режим «только звук» на активном клиенте.
  */
 @Composable
 fun SettingsScreen(
     role: String,
     onBack: () -> Unit,
     onVideoQualityChange: ((VideoQuality) -> Unit)? = null,
+    onAudioOnlyChange: ((Boolean) -> Unit)? = null,
     viewModel: AppSettingsViewModel = viewModel()
 ) {
     val threshold by viewModel.thresholdPercent.collectAsStateWithLifecycle()
@@ -114,6 +123,7 @@ fun SettingsScreen(
     val alertSound by viewModel.alertSound.collectAsStateWithLifecycle()
     val alertVibrate by viewModel.alertVibrate.collectAsStateWithLifecycle()
     val videoQuality by viewModel.videoQuality.collectAsStateWithLifecycle()
+    val audioOnly by viewModel.audioOnly.collectAsStateWithLifecycle()
     val motionDetection by viewModel.motionDetection.collectAsStateWithLifecycle()
     val eventRecording by viewModel.eventRecording.collectAsStateWithLifecycle()
 
@@ -258,6 +268,37 @@ fun SettingsScreen(
                             Switch(
                                 checked = eventRecording,
                                 onCheckedChange = { viewModel.setEventRecording(it) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (role == "client") {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Только звук (ночной дозор)", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    "Видео не передаётся, камера наблюдателя не включается — " +
+                                        "меньше расход батареи и трафика. Тревоги по громкому звуку работают.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Switch(
+                                checked = audioOnly,
+                                onCheckedChange = {
+                                    if (onAudioOnlyChange != null) {
+                                        onAudioOnlyChange(it)
+                                    } else {
+                                        viewModel.setAudioOnly(it)
+                                    }
+                                }
                             )
                         }
                     }

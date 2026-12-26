@@ -59,7 +59,7 @@ class SignalingClient {
     }
     private var current: ClientSession? = null
 
-    suspend fun connect(info: ConnectionInfo): ClientSession {
+    suspend fun connect(info: ConnectionInfo, clientId: String = ""): ClientSession {
         val ws = try {
             http.webSocketSession(
                 urlString = "ws://${info.host}:${info.port}/ws"
@@ -73,7 +73,11 @@ class SignalingClient {
                 Frame.Text(
                     Protocol.encode(
                         MsgType.HELLO,
-                        mapOf("token" to info.token, "version" to Protocol.VERSION.toString())
+                        buildMap {
+                            put("token", info.token)
+                            put("version", Protocol.VERSION.toString())
+                            if (clientId.isNotBlank()) put("client_id", clientId)
+                        }
                     )
                 )
             )

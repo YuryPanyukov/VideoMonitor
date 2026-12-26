@@ -48,7 +48,8 @@ class ClientConnectionManager(
     private val policyFactory: () -> BackoffPolicy = {
         BackoffPolicy(initialMs = 1_000, maxMs = 10_000, maxAttempts = 50)
     },
-    private val pingIntervalMs: Long = PING_INTERVAL_MS
+    private val pingIntervalMs: Long = PING_INTERVAL_MS,
+    private val clientIdProvider: suspend () -> String = { "" }
 ) {
     private val _state = MutableStateFlow<ClientState>(ClientState.Idle)
     val state: StateFlow<ClientState> = _state.asStateFlow()
@@ -110,7 +111,8 @@ class ClientConnectionManager(
             activeClient = client
             var connected = false
             try {
-                val s = client.connect(info)
+                val clientId = runCatching { clientIdProvider() }.getOrDefault("")
+                val s = client.connect(info, clientId)
                 session = s
                 failures = 0
                 connected = true

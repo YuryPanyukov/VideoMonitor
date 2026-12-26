@@ -3,6 +3,7 @@ package Code_SyS.videomonitor.media
 import android.content.Context
 import android.util.Log
 import Code_SyS.videomonitor.protocol.MsgType
+import Code_SyS.videomonitor.protocol.SessionMode
 import kotlinx.coroutines.CoroutineScope
 import org.webrtc.AudioSource
 import org.webrtc.AudioTrack
@@ -23,6 +24,9 @@ import org.webrtc.VideoTrack
 /**
  * Медиа-сессия клиента: принимает видео и аудио наблюдателя,
  * отправляет голос клиента при включённом микрофоне.
+ *
+ * В режиме «только звук» ([audioOnly] = true) видео-трансивер не добавляется,
+ * offer не содержит видеомедиалинии, и наблюдатель не открывает камеру.
  */
 class ClientMediaSession(
     context: Context,
@@ -33,12 +37,14 @@ class ClientMediaSession(
     private val onError: (String) -> Unit = {},
     private val onVideoSize: (Int, Int) -> Unit = { _, _ -> },
     private val onLog: (String) -> Unit = {},
+    private val audioOnly: Boolean = false,
     eglContext: EglBase.Context? = null
 ) {
     private val resources = WebRtcCore.createResources(context, eglContext)
     private var pc: PeerConnection? = null
     private var audioSource: AudioSource? = null
     private var localAudioTrack: AudioTrack? = null
+    private var remoteAudioTrack: AudioTrack? = null
     private var remoteVideoTrack: VideoTrack? = null
     private var renderer: VideoSink? = null
 
@@ -59,6 +65,8 @@ class ClientMediaSession(
     private var localDescriptionSet = false
     @Volatile
     private var talkEnabled = false
+    @Volatile
+    private var soundEnabled = true
     @Volatile
     private var closed = false
 
@@ -89,12 +97,17 @@ class ClientMediaSession(
             peer.addTrack(track)
         }.onFailure { reportError("Микрофон клиента недоступен: ${it.message}") }
 
-        runCatching {
-            peer.addTransceiver(
-                MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
-                RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
-            )
-        }.onFailure { reportError("Не удалось добавить видео-трансивер: ${it.message}") }
+        if (audioOnly) {
+            // Режим «только звук»: видеомедиалинию не добавляем, наблюдатель не открывает камеру.
+            onLog("Режим «только звук»: видео-трансивер не добавляется")
+        } else {
+            runCatching {
+                peer.addTransceiver(
+                    MediaStreamTrack.MediaType.MEDIA_TYPE_VIDEO,
+                    RtpTransceiver.RtpTransceiverInit(RtpTransceiver.RtpTransceiverDirection.RECV_ONLY)
+                )
+            }.onFailure { reportError("Не удалось добавить видео-трансивер: ${it.message}") }
+        }
 
         peer.createOffer(object : SimpleSdpObserver() {
             override fun onCreateSuccess(sdp: SessionDescription?) {
@@ -103,7 +116,18 @@ class ClientMediaSession(
                     override fun onSetSuccess() {
                         localDescriptionSet = true
                         onLog("Локальное описание клиента: ${sdp.description.length} символов")
-                        onSignal(MsgType.OFFER, mapOf("sdp" to sdp.description))
+                        onSignal(
+                            MsgType.OFFER,
+                            mapOf(
+                                "sdp" to sdp.description,
+                                // Режим сессии: наблюдатель решает, открывать ли камеру.
+                                "mode" to if (audioOnly) {
+                                    SessionMode.AUDIO_ONLY.key
+                                } else {
+                                    SessionMode.VIDEO.key
+                                }
+                            )
+                        )
                         runCatching { localAudioTrack?.setEnabled(talkEnabled) }
                     }
 
@@ -163,6 +187,26 @@ class ClientMediaSession(
         }
     }
 
+    /** Включение/выключение звука наблюдателя на клиенте (микрофон клиента не затрагивается). */
+    fun setSoundEnabled(enabled: Boolean) {
+        soundEnabled = enabled
+        applySoundState()
+        onLog("Звук наблюдателя: ${if (enabled) "включён" else "выключен"}")
+    }
+
+    private fun attachRemoteAudio(track: AudioTrack) {
+        if (remoteAudioTrack === track) return
+        remoteAudioTrack = track
+        applySoundState()
+        onLog("Аудиотрек наблюдателя добавлен: soundEnabled=$soundEnabled")
+    }
+
+    private fun applySoundState() {
+        val track = remoteAudioTrack ?: return
+        runCatching { track.setEnabled(soundEnabled) }
+        runCatching { track.setVolume(if (soundEnabled) 1.0 else 0.0) }
+    }
+
     fun attachRenderer(sink: VideoSink?) {
         renderer?.let { old -> runCatching { remoteVideoTrack?.removeSink(old) } }
         renderer = sink
@@ -211,19 +255,24 @@ class ClientMediaSession(
         override fun onIceCandidatesRemoved(candidates: Array<out IceCandidate>?) {}
         override fun onAddStream(stream: MediaStream?) {
             stream?.videoTracks?.forEach { track -> attachRemoteVideo(track) }
+            stream?.audioTracks?.forEach { track -> attachRemoteAudio(track) }
         }
 
         override fun onRemoveStream(stream: MediaStream?) {}
         override fun onDataChannel(channel: DataChannel?) {}
         override fun onRenegotiationNeeded() {}
         override fun onAddTrack(receiver: RtpReceiver?, streams: Array<out MediaStream>?) {
-            val track = receiver?.track()
-            if (track is VideoTrack) attachRemoteVideo(track)
+            when (val track = receiver?.track()) {
+                is VideoTrack -> attachRemoteVideo(track)
+                is AudioTrack -> attachRemoteAudio(track)
+            }
         }
 
         override fun onTrack(transceiver: RtpTransceiver?) {
-            val track = transceiver?.receiver?.track()
-            if (track is VideoTrack) attachRemoteVideo(track)
+            when (val track = transceiver?.receiver?.track()) {
+                is VideoTrack -> attachRemoteVideo(track)
+                is AudioTrack -> attachRemoteAudio(track)
+            }
         }
     }
 
@@ -234,6 +283,8 @@ class ClientMediaSession(
         runCatching { remoteVideoTrack?.dispose() }
         remoteVideoTrack = null
         runCatching { onVideoTrack(null) }
+        runCatching { remoteAudioTrack?.setEnabled(false) }
+        remoteAudioTrack = null
         runCatching { localAudioTrack?.dispose() }
         localAudioTrack = null
         runCatching { audioSource?.dispose() }

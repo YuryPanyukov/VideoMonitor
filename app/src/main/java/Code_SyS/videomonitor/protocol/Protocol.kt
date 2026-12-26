@@ -39,6 +39,23 @@ object MsgType {
     const val CAMERA_STATE = "camera_state"
 }
 
+/**
+ * Режим медиа-сессии, который клиент передаёт в payload OFFER.
+ * [AUDIO_ONLY] — «только звук» (ночной дозор): наблюдатель не открывает камеру и не создаёт видеотрек.
+ */
+enum class SessionMode(val key: String) {
+    VIDEO("video"),
+    AUDIO_ONLY("audio");
+
+    val audioOnly: Boolean get() = this == AUDIO_ONLY
+
+    companion object {
+        /** Неизвестный или пустой ключ трактуется как полный режим (обратная совместимость). */
+        fun fromKey(key: String?): SessionMode =
+            entries.firstOrNull { it.key.equals(key?.trim(), ignoreCase = true) } ?: VIDEO
+    }
+}
+
 object AlertKind {
     const val VOLUME = "volume"
     const val MOTION = "motion"

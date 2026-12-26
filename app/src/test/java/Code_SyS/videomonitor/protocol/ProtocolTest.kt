@@ -45,6 +45,45 @@ class ProtocolTest {
     }
 }
 
+class SessionModeTest {
+
+    @Test
+    fun fromKey_parsesKnownModes() {
+        assertEquals(SessionMode.VIDEO, SessionMode.fromKey("video"))
+        assertEquals(SessionMode.AUDIO_ONLY, SessionMode.fromKey("audio"))
+    }
+
+    @Test
+    fun fromKey_isCaseInsensitiveAndTrimmed() {
+        assertEquals(SessionMode.AUDIO_ONLY, SessionMode.fromKey(" AUDIO "))
+        assertEquals(SessionMode.VIDEO, SessionMode.fromKey("Video"))
+    }
+
+    @Test
+    fun fromKey_unknownOrMissing_defaultsToVideo() {
+        assertEquals(SessionMode.VIDEO, SessionMode.fromKey(null))
+        assertEquals(SessionMode.VIDEO, SessionMode.fromKey(""))
+        assertEquals(SessionMode.VIDEO, SessionMode.fromKey("garbage"))
+    }
+
+    @Test
+    fun audioOnly_flagMatchesMode() {
+        assertTrue(SessionMode.AUDIO_ONLY.audioOnly)
+        assertTrue(!SessionMode.VIDEO.audioOnly)
+    }
+
+    @Test
+    fun offerPayload_roundTripKeepsMode() {
+        val raw = Protocol.encode(
+            type = MsgType.OFFER,
+            payload = mapOf("sdp" to "v=0", "mode" to SessionMode.AUDIO_ONLY.key)
+        )
+        val env = Protocol.decode(raw)
+        assertNotNull(env)
+        assertEquals(SessionMode.AUDIO_ONLY, SessionMode.fromKey(env!!.payload["mode"]))
+    }
+}
+
 class QrCodecTest {
 
     private val token = "550e8400-e29b-41d4-a716-446655440000"

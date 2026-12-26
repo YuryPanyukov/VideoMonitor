@@ -64,6 +64,7 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import Code_SyS.videomonitor.data.VideoQuality
+import Code_SyS.videomonitor.media.CameraFrameTransform
 import Code_SyS.videomonitor.protocol.QrCodec
 import Code_SyS.videomonitor.ui.PermissionNotice
 import Code_SyS.videomonitor.ui.QrBitmap
@@ -622,10 +623,10 @@ private fun ObserverPreviewView(
                 LocalPreview.sink = object : VideoSink {
                     override fun onFrame(frame: VideoFrame) {
                         val rotation = frame.rotation
-                        val w = frame.buffer.width.toFloat()
-                        val h = frame.buffer.height.toFloat()
-                        if (w > 0f && h > 0f) {
-                            val aspect = if (rotation == 90 || rotation == 270) h / w else w / h
+                        val w = frame.buffer.width
+                        val h = frame.buffer.height
+                        if (w > 0 && h > 0) {
+                            val aspect = CameraFrameTransform.aspectRatio(w, h, rotation)
                             if (aspect != lastAspect) {
                                 lastAspect = aspect
                                 renderer?.post { onAspectChanged(aspect) }

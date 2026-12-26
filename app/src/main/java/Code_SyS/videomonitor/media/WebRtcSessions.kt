@@ -45,6 +45,9 @@ internal open class SimpleSdpObserver : SdpObserver {
 /**
  * Медиа-сессия наблюдателя: отправляет клиенту микрофон и камеру,
  * принимает голос клиента (воспроизводится через WebRTC ADM).
+ *
+ * В режиме «только звук» ([audioOnly] = true) камера не открывается и видеотрек
+ * не создаётся — остаётся микрофон, статистика уровня звука и тревоги по громкости.
  */
 class ObserverMediaSession(
     private val context: Context,
@@ -57,7 +60,8 @@ class ObserverMediaSession(
     private val previewSinkProvider: () -> VideoSink? = { null },
     private val previewEglContext: EglBase.Context? = null,
     private val preferredCameraId: () -> String? = { null },
-    private val onCameraReady: (ObserverCameraCapturer) -> Unit = {}
+    private val onCameraReady: (ObserverCameraCapturer) -> Unit = {},
+    private val audioOnly: Boolean = false
 ) {
     private val resources = WebRtcCore.createResources(context, previewEglContext)
     private var pc: PeerConnection? = null
@@ -104,11 +108,16 @@ class ObserverMediaSession(
             peer.addTrack(track)
         }.onFailure { onLog("Аудио недоступно: ${it.message}") }
 
-        val cameraTrack = createCameraTrack()
-        if (cameraTrack != null) {
-            videoTrack = cameraTrack
-            videoSender = peer.addTrack(cameraTrack)
-            applyVideoQuality(desiredQuality)
+        if (audioOnly) {
+            // Режим «только звук»: камера не нужна — не открываем её и не создаём видеотрек.
+            onLog("Режим «только звук»: камера не используется")
+        } else {
+            val cameraTrack = createCameraTrack()
+            if (cameraTrack != null) {
+                videoTrack = cameraTrack
+                videoSender = peer.addTrack(cameraTrack)
+                applyVideoQuality(desiredQuality)
+            }
         }
 
         val offer = SessionDescription(SessionDescription.Type.OFFER, offerSdp)
@@ -198,6 +207,12 @@ class ObserverMediaSession(
     /** Активный захват камеры этой медиа-сессии (для управления зумом/фокусом). */
     val camera: ObserverCameraCapturer? get() = cameraCapturer
 
+    /**
+     * Нужна ли камере этого сеанса. В режиме «только звук» камерой владеет
+     * локальный предпросмотр наблюдателя, а не медиа-сессия.
+     */
+    val usesCamera: Boolean get() = !audioOnly
+
     /** Фонарик во время передачи видео: включается в сеансе камеры. */
     fun setTorch(on: Boolean): Boolean = cameraCapturer?.setTorch(on) == true
 
@@ -209,6 +224,7 @@ class ObserverMediaSession(
     /** Записывает короткий клип по событию (движение или громкий звук). */
     fun recordEventClip(file: java.io.File, durationMs: Long, onFinished: (Boolean) -> Unit) {
         val capturer = cameraCapturer
+        // В режиме «только звук» камеры нет — клип записать нечем.
         if (capturer == null) {
             onFinished(false)
             return

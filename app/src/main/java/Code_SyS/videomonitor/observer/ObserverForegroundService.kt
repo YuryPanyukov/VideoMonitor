@@ -30,6 +30,7 @@ import Code_SyS.videomonitor.network.SignalingServer
 import Code_SyS.videomonitor.protocol.AlertKind
 import Code_SyS.videomonitor.protocol.ConnectionInfo
 import Code_SyS.videomonitor.protocol.MsgType
+import Code_SyS.videomonitor.protocol.SessionMode
 import Code_SyS.videomonitor.session.VolumeAnalyzer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -261,8 +262,29 @@ class ObserverForegroundService : Service() {
             expectedToken = token,
             deviceName = deviceName,
             bindPort = bindPort,
-            approveClient = { remote -> ObserverSessionManager.requestClientApproval(remote) }
+            approveClient = { remote, clientKey -> isClientApproved(remote, clientKey) }
         )
+
+    /**
+     * Возвращает true без вопроса, если этот клиент уже подтверждался ранее
+     * (его постоянный client_id сохранён в DataStore). Новый клиент спрашивает разрешение
+     * и после «Принять» запоминается навсегда до сброса токена наблюдателя.
+     */
+    private suspend fun isClientApproved(remote: String, clientKey: String): Boolean {
+        val settings = (application as RadioNannyApp).settings
+        val remembered = runCatching { settings.isClientApproved(clientKey) }.getOrDefault(false)
+        if (remembered) {
+            Log.i(TAG, "Client auto-approved: key=$clientKey remote=$remote")
+            return true
+        }
+        val approved = ObserverSessionManager.requestClientApproval(remote)
+        if (approved) {
+            runCatching { settings.approveClient(clientKey) }
+                .onFailure { Log.w(TAG, "Failed to remember approved client", it) }
+            Log.i(TAG, "Client approved and remembered: key=$clientKey remote=$remote")
+        }
+        return approved
+    }
 
     private suspend fun collectEvents(srv: SignalingServer) {
         srv.events.collect { event ->
@@ -297,8 +319,10 @@ class ObserverForegroundService : Service() {
             when (env.type) {
                 MsgType.OFFER -> {
                     val sdp = env.payload["sdp"] ?: return@collect
+                    val audioOnly = SessionMode.fromKey(env.payload["mode"]).audioOnly
                     mediaSession?.close()
-                    stopPreviewCapturer()
+                    // В режиме «только звук» камеру занимает не сеанс, а предпросмотр — не трогаем его.
+                    if (!audioOnly) stopPreviewCapturer()
                     var session: ObserverMediaSession? = null
                     val newSession = ObserverMediaSession(
                         context = applicationContext,
@@ -311,18 +335,25 @@ class ObserverForegroundService : Service() {
                         },
                         onAudioLevel = { level -> handleAudioLevel(srv, level) },
                         onLog = { Log.d(TAG, it) },
-                        motionDetectionEnabled = { motionDetection },
+                        motionDetectionEnabled = { motionDetection && !audioOnly },
                         onMotion = { handleMotion(srv) },
                         previewSinkProvider = { LocalPreview.sink },
-                        previewEglContext = LocalPreview.sharedEglBase().eglBaseContext,
+                        previewEglContext = if (audioOnly) null
+                        else LocalPreview.sharedEglBase().eglBaseContext,
                         preferredCameraId = { selectedCameraId },
-                        onCameraReady = { capturer -> bindCameraControls(capturer) }
+                        onCameraReady = { capturer -> bindCameraControls(capturer) },
+                        audioOnly = audioOnly
                     )
                     session = newSession
                     mediaSession = newSession
                     newSession.applyVideoQuality(videoQuality)
                     newSession.startWithOffer(sdp)
                     bindCameraControls(newSession.camera)
+                    if (audioOnly) {
+                        // Камера свободна — восстанавливаем локальный предпросмотр, если он был включён.
+                        syncPreview()
+                        updateNotification("Клиент слушает: только звук")
+                    }
                     scope.launch {
                         sendCameraList(srv)
                         sendCameraState(srv, selectedCameraId)
@@ -466,7 +497,9 @@ class ObserverForegroundService : Service() {
     /** Локальный предпросмотр камеры на телефоне-наблюдателе. */
     private fun syncPreview() {
         val want = LocalPreview.visible.value
-        if (want && mediaSession == null) {
+        // Камеру занимает только сессия с видео: в режиме «только звук» предпросмотр работает.
+        val cameraBusy = mediaSession?.usesCamera == true
+        if (want && !cameraBusy) {
             startPreviewCapturer()
         } else {
             stopPreviewCapturer()
@@ -474,7 +507,7 @@ class ObserverForegroundService : Service() {
     }
 
     private fun startPreviewCapturer() {
-        if (previewCapturer != null || mediaSession != null) return
+        if (previewCapturer != null || mediaSession?.usesCamera == true) return
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return
         runCatching {
             // Тот же корневой EGL-контекст, что и у рендерера предпросмотра:

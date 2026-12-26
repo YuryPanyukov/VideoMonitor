@@ -204,7 +204,7 @@ class SignalingTest {
         val gated = SignalingServer(
             expectedToken = token,
             host = "127.0.0.1",
-            approveClient = { decision.await() }
+            approveClient = { _, _ -> decision.await() }
         )
         val gatedPort = gated.start()
         val client = SignalingClient()
@@ -225,11 +225,54 @@ class SignalingTest {
     }
 
     @Test
+    fun clientId_isPassedToApproval() = runBlocking {
+        val keys = mutableListOf<String>()
+        val gated = SignalingServer(
+            expectedToken = token,
+            host = "127.0.0.1",
+            approveClient = { _, key -> keys += key; true }
+        )
+        val gatedPort = gated.start()
+        val client = SignalingClient()
+        try {
+            val session = client.connect(
+                ConnectionInfo("127.0.0.1", gatedPort, token),
+                clientId = "client-42"
+            )
+            assertEquals(listOf("client-42"), keys)
+            session.close()
+        } finally {
+            client.close()
+            gated.stop()
+        }
+    }
+
+    @Test
+    fun missingClientId_usesRemoteAddressAsApprovalKey() = runBlocking {
+        val keys = mutableListOf<String>()
+        val gated = SignalingServer(
+            expectedToken = token,
+            host = "127.0.0.1",
+            approveClient = { _, key -> keys += key; true }
+        )
+        val gatedPort = gated.start()
+        val client = SignalingClient()
+        try {
+            val session = client.connect(ConnectionInfo("127.0.0.1", gatedPort, token))
+            assertEquals(listOf("127.0.0.1"), keys)
+            session.close()
+        } finally {
+            client.close()
+            gated.stop()
+        }
+    }
+
+    @Test
     fun approvalRejected_clientGetsRejectedReason() = runBlocking {
         val gated = SignalingServer(
             expectedToken = token,
             host = "127.0.0.1",
-            approveClient = { false }
+            approveClient = { _, _ -> false }
         )
         val gatedPort = gated.start()
         val client = SignalingClient()

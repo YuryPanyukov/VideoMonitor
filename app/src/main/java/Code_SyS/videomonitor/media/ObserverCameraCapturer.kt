@@ -146,6 +146,7 @@ class ObserverCameraCapturer(
         // Снимаем эту трансформацию матрицей и передаём итоговый поворот в метаданных кадра,
         // как это делает WebRTC Camera2Session: иначе поворот учитывается дважды и
         // предпросмотр/клиент видят повёрнутую картинку.
+        // ВАЖНО: см. AGENTS.md «Камера и ориентация кадров» и CameraOrientationTest.
         val frame = runCatching { transformFrame(rawFrame) }.getOrDefault(rawFrame)
         try {
             runCatching { observer?.onFrameCaptured(frame) }
@@ -181,8 +182,8 @@ class ObserverCameraCapturer(
         val buffer = frame.buffer as? VideoFrame.TextureBuffer ?: return frame
         val matrix = Matrix()
         matrix.preTranslate(0.5f, 0.5f)
-        if (frontFacing) matrix.preScale(-1f, 1f)
-        matrix.preRotate(-sensorOrientation.toFloat())
+        if (CameraFrameTransform.undoFrontMirror(frontFacing)) matrix.preScale(-1f, 1f)
+        matrix.preRotate(CameraFrameTransform.textureUndoRotation(sensorOrientation))
         matrix.preTranslate(-0.5f, -0.5f)
         val transformed = buffer.applyTransformMatrix(matrix, buffer.width, buffer.height)
         return VideoFrame(transformed, lastFrameRotation, frame.timestampNs)
@@ -335,14 +336,11 @@ class ObserverCameraCapturer(
         }
     }
 
-    private fun frameRotation(): Int {
-        val device = displayRotationDegrees()
-        return if (frontFacing) {
-            (sensorOrientation + device) % 360
-        } else {
-            (sensorOrientation - device + 360) % 360
-        }
-    }
+    private fun frameRotation(): Int = CameraFrameTransform.frameRotation(
+        sensorOrientation = sensorOrientation,
+        frontFacing = frontFacing,
+        displayRotationDegrees = displayRotationDegrees()
+    )
 
     private fun registerDisplayListener() {
         if (displayListener != null) return
@@ -536,12 +534,7 @@ class ObserverCameraCapturer(
     }
 
     private fun displayToSensor(normalizedX: Float, normalizedY: Float): Pair<Float, Float> =
-        when (lastFrameRotation) {
-            90 -> normalizedY to (1f - normalizedX)
-            180 -> (1f - normalizedX) to (1f - normalizedY)
-            270 -> (1f - normalizedY) to normalizedX
-            else -> normalizedX to normalizedY
-        }
+        CameraFrameTransform.displayToSensor(normalizedX, normalizedY, lastFrameRotation)
 
     /**
      * Включает/выключает фонарик в текущем сеансе камеры.

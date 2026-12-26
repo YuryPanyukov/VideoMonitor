@@ -46,7 +46,8 @@ class SignalingServer(
     private val deviceName: String = "Android",
     private val bindPort: Int = 0,
     // Подтверждение нового клиента пользователем (по умолчанию — разрешать).
-    private val approveClient: suspend (remote: String) -> Boolean = { true }
+    // Второй аргумент — стабильный ключ клиента: client_id или адрес для старых клиентов.
+    private val approveClient: suspend (remote: String, clientKey: String) -> Boolean = { _, _ -> true }
 ) {
     private var server: EmbeddedServer<*, *>? = null
     @Volatile
@@ -107,8 +108,9 @@ class SignalingServer(
                             reject(CloseReasons.BUSY)
                             return@webSocket
                         }
+                        val clientKey = hello.payload["client_id"]?.trim().orEmpty().ifBlank { remote }
                         val approved = try {
-                            approveClient(remote)
+                            approveClient(remote, clientKey)
                         } catch (e: kotlinx.coroutines.CancellationException) {
                             throw e
                         } catch (_: Throwable) {

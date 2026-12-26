@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.SurfaceHolder
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -52,6 +53,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -95,9 +97,11 @@ fun ClientScreen(
     val mediaActive by viewModel.mediaActive.collectAsStateWithLifecycle()
     val mediaStatus by viewModel.mediaStatus.collectAsStateWithLifecycle()
     val talking by viewModel.talking.collectAsStateWithLifecycle()
+    val soundEnabled by viewModel.soundEnabled.collectAsStateWithLifecycle()
     val mediaError by viewModel.mediaError.collectAsStateWithLifecycle()
     val volumeLevel by viewModel.volumeLevel.collectAsStateWithLifecycle()
     val savedConnection by viewModel.savedConnection.collectAsStateWithLifecycle()
+    val audioOnly by viewModel.audioOnly.collectAsStateWithLifecycle()
 
     var message by remember { mutableStateOf<String?>(null) }
     var fullscreen by remember { mutableStateOf(false) }
@@ -142,8 +146,8 @@ fun ClientScreen(
 
     BackHandler(enabled = fullscreen) { fullscreen = false }
 
-    LaunchedEffect(mediaActive) {
-        if (!mediaActive) fullscreen = false
+    LaunchedEffect(mediaActive, audioOnly) {
+        if (!mediaActive || audioOnly) fullscreen = false
     }
 
     val view = LocalView.current
@@ -159,6 +163,17 @@ fun ClientScreen(
         }
         onDispose {
             if (fullscreen) controller?.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+
+    // Пока идёт просмотр, не даём экрану погаснуть и прервать сессию.
+    DisposableEffect(mediaActive) {
+        val window = (view.context as? Activity)?.window
+        if (mediaActive) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
     }
 
@@ -248,7 +263,8 @@ fun ClientScreen(
         SettingsScreen(
             role = "client",
             onBack = { showSettings = false },
-            onVideoQualityChange = { viewModel.setVideoQuality(it) }
+            onVideoQualityChange = { viewModel.setVideoQuality(it) },
+            onAudioOnlyChange = { viewModel.setAudioOnly(it) }
         )
         return
     }
@@ -417,7 +433,10 @@ fun ClientScreen(
 
                     Card(modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.padding(16.dp)) {
-                            Text("Видео и звук", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                if (audioOnly) "Звук (только звук)" else "Звук и видео",
+                                style = MaterialTheme.typography.titleMedium
+                            )
                             Text(
                                 "WebRTC: " + when (mediaStatus) {
                                     MediaStatus.OFF -> "не запущено"
@@ -433,7 +452,7 @@ fun ClientScreen(
                                 }
                             )
                             Spacer(Modifier.height(8.dp))
-                            if (cameras.isNotEmpty()) {
+                            if (cameras.isNotEmpty() && !audioOnly) {
                                 Spacer(Modifier.height(8.dp))
                                 Text(
                                     "Камера наблюдателя",
@@ -462,7 +481,22 @@ fun ClientScreen(
                                 }
                             }
                             if (mediaActive) {
-                                if (fullscreen) {
+                                if (audioOnly) {
+                                    // Режим «только звук»: видео не передаётся, камера наблюдателя выключена.
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(120.dp)
+                                            .background(Color.Black),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            "Ночной дозор: только звук\nКамера наблюдателя выключена",
+                                            color = Color.White,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                } else if (fullscreen) {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -491,7 +525,12 @@ fun ClientScreen(
                                 Spacer(Modifier.height(8.dp))
                             } else {
                                 Text(
-                                    "Нажмите «Смотреть и слушать», чтобы получать видео и звук от наблюдателя.",
+                                    if (audioOnly) {
+                                        "Нажмите «Слушать», чтобы получать звук от наблюдателя. " +
+                                            "Видео и камера наблюдателя выключены."
+                                    } else {
+                                        "Нажмите «Смотреть и слушать», чтобы получать видео и звук от наблюдателя."
+                                    },
                                     style = MaterialTheme.typography.bodySmall
                                 )
                             }
@@ -503,7 +542,9 @@ fun ClientScreen(
                                 OutlinedButton(
                                     onClick = { viewModel.stopMedia() },
                                     modifier = Modifier.fillMaxWidth()
-                                ) { Text("Остановить просмотр") }
+                                ) {
+                                    Text(if (audioOnly) "Остановить прослушивание" else "Остановить просмотр")
+                                }
                                 Spacer(Modifier.height(8.dp))
                                 Button(
                                     onClick = { viewModel.setTalk(!talking) },
@@ -518,35 +559,44 @@ fun ClientScreen(
                                 ) {
                                     Text(if (talking) "Говорить: микрофон включён" else "Говорить")
                                 }
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = { viewModel.setSoundEnabled(!soundEnabled) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (soundEnabled) "Выключить звук камеры" else "Включить звук камеры")
+                                }
                             } else {
                                 Button(
                                     onClick = { startMediaWithPermissions() },
                                     modifier = Modifier.fillMaxWidth()
-                                ) { Text("Смотреть и слушать") }
+                                ) { Text(if (audioOnly) "Слушать" else "Смотреть и слушать") }
                             }
                         }
                     }
 
-                    Card(modifier = Modifier.fillMaxWidth()) {
-                        Column(Modifier.padding(16.dp)) {
-                            Text("Фонарик наблюдателя", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                when (torchOn) {
-                                    true -> "Сейчас включён"
-                                    false -> "Сейчас выключен"
-                                    null -> "Состояние неизвестно"
-                                },
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            torchError?.let { error ->
-                                Text(error, color = MaterialTheme.colorScheme.error)
-                            }
-                            Spacer(Modifier.height(8.dp))
-                            Button(
-                                onClick = { viewModel.toggleTorch() },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(if (torchOn == true) "Выключить фонарик" else "Включить фонарик")
+                    if (!audioOnly) {
+                        Card(modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(16.dp)) {
+                                Text("Фонарик наблюдателя", style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    when (torchOn) {
+                                        true -> "Сейчас включён"
+                                        false -> "Сейчас выключен"
+                                        null -> "Состояние неизвестно"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                torchError?.let { error ->
+                                    Text(error, color = MaterialTheme.colorScheme.error)
+                                }
+                                Spacer(Modifier.height(8.dp))
+                                Button(
+                                    onClick = { viewModel.toggleTorch() },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(if (torchOn == true) "Выключить фонарик" else "Включить фонарик")
+                                }
                             }
                         }
                     }
@@ -613,7 +663,7 @@ fun ClientScreen(
         }
     }
 
-    if (fullscreen && mediaActive) {
+    if (fullscreen && mediaActive && !audioOnly) {
         val videoAspectFull by viewModel.videoAspect.collectAsStateWithLifecycle()
         VideoPreview(
             viewModel = viewModel,

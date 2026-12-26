@@ -60,7 +60,10 @@ internal class MediaAutoRestart {
 
 class ClientViewModel(app: Application) : AndroidViewModel(app) {
     private val settings = (app as RadioNannyApp).settings
-    private val manager = ClientConnectionManager(viewModelScope)
+    private val manager = ClientConnectionManager(
+        scope = viewModelScope,
+        clientIdProvider = { settings.getOrCreateClientId() }
+    )
     private val notifier = AlertNotifier(app)
     private val mediaScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 
@@ -92,6 +95,10 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
 
     private val _talking = MutableStateFlow(false)
     val talking: StateFlow<Boolean> = _talking.asStateFlow()
+
+    /** Воспроизводится ли звук наблюдателя (false — клиент выключил звук). */
+    private val _soundEnabled = MutableStateFlow(true)
+    val soundEnabled: StateFlow<Boolean> = _soundEnabled.asStateFlow()
 
     private val _mediaError = MutableStateFlow<String?>(null)
     val mediaError: StateFlow<String?> = _mediaError.asStateFlow()
@@ -128,6 +135,10 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope, SharingStarted.Eagerly, SettingsRepository.DEFAULT_VIDEO_QUALITY
     )
 
+    /** Режим «только звук» (ночной дозор): видео не запрашивается, камера наблюдателя выключена. */
+    private val _audioOnly = MutableStateFlow(false)
+    val audioOnly: StateFlow<Boolean> = _audioOnly.asStateFlow()
+
     private var mediaSession: ClientMediaSession? = null
     private var renderer: SurfaceViewRenderer? = null
     private val mediaAutoRestart = MediaAutoRestart()
@@ -135,6 +146,10 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     init {
         viewModelScope.launch {
             settings.savedConnection.collect { _savedConnection.value = it }
+        }
+
+        viewModelScope.launch {
+            settings.audioOnly.collect { _audioOnly.value = it }
         }
 
         viewModelScope.launch {
@@ -269,6 +284,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         if (mediaSession != null) return
         _mediaError.value = null
         _mediaStatus.value = MediaStatus.CONNECTING
+        val audioOnlyMode = audioOnly.value
         var session: ClientMediaSession? = null
         val newSession = ClientMediaSession(
             context = getApplication(),
@@ -300,18 +316,21 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
                 }
             },
             onLog = { Log.d(TAG, it) },
-            eglContext = eglBase.eglBaseContext
+            audioOnly = audioOnlyMode,
+            // В режиме «только звук» рендерера нет — EGL-контекст сессии не нужен.
+            eglContext = if (audioOnlyMode) null else eglBase.eglBaseContext
         )
         session = newSession
         mediaSession = newSession
+        newSession.setSoundEnabled(_soundEnabled.value)
         _mediaActive.value = true
-        renderer?.let { newSession.attachRenderer(it) }
+        if (!audioOnlyMode) renderer?.let { newSession.attachRenderer(it) }
         newSession.start()
         // Держим процесс живым в фоне, чтобы звук, видео и тревоги работали при выключенном экране.
         ClientForegroundService.start(getApplication())
     }
 
-    private fun closeMediaSession() {
+    private fun closeMediaSession(sendStop: Boolean = true) {
         ClientForegroundService.stop(getApplication())
         val session = mediaSession ?: return
         mediaSession = null
@@ -320,7 +339,7 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
         _mediaError.value = null
         _talking.value = false
         runCatching { session.close() }
-        if (state.value is ClientState.Connected) {
+        if (sendStop && state.value is ClientState.Connected) {
             manager.send(MsgType.MEDIA_STOP)
         }
     }
@@ -328,6 +347,11 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
     fun setTalk(enabled: Boolean) {
         _talking.value = enabled
         mediaSession?.setTalkEnabled(enabled)
+    }
+
+    fun setSoundEnabled(enabled: Boolean) {
+        _soundEnabled.value = enabled
+        mediaSession?.setSoundEnabled(enabled)
     }
 
     fun toggleTorch() {
@@ -354,6 +378,23 @@ class ClientViewModel(app: Application) : AndroidViewModel(app) {
             settings.setVideoQuality(quality)
             if (state.value is ClientState.Connected) {
                 manager.send(MsgType.SET_VIDEO_QUALITY, mapOf("quality" to quality.key))
+            }
+        }
+    }
+
+    /**
+     * Переключает режим «только звук». Если медиа-сессия уже идёт, она перезапускается
+     * с новым OFFER: наблюдатель открывает или освобождает камеру.
+     */
+    fun setAudioOnly(enabled: Boolean) {
+        viewModelScope.launch {
+            _audioOnly.value = enabled
+            settings.setAudioOnly(enabled)
+            if (_mediaActive.value) {
+                // MEDIA_STOP не отправляем: новый OFFER сам закрывает старую сессию на наблюдателе,
+                // и порядок «стоп → offer» не зависит от планировщика корутин отправки.
+                closeMediaSession(sendStop = false)
+                startMediaInternal()
             }
         }
     }
